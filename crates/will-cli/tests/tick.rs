@@ -56,6 +56,12 @@ case "$*" in
     cat > /dev/null
     jq --argjson n "$n" 'map(if .number == $n then .state = "closed" else . end)' "$FAKE/issues" > "$FAKE/tmp" && mv "$FAKE/tmp" "$FAKE/issues"
     jq --argjson n "$n" '.[] | select(.number == $n)' "$FAKE/issues" ;;
+  "api user")
+    if [ "$kind" = User ] && [ -z "$HIDE_USER" ]; then
+      printf '{"login":"%s"}\n' "$login"
+    else
+      printf '%s\n' "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1
+    fi ;;
   *"issues?state=all"*) cat "$FAKE/issues" ;;
   *"issues?state=open"*) jq 'map(select(.state == "open"))' "$FAKE/issues" ;;
   *"/comments?"*)
@@ -150,6 +156,7 @@ impl Sandbox {
             .env_remove("FAKE_ASSOC")
             .env_remove("FAIL")
             .env_remove("LOSE")
+            .env_remove("HIDE_USER")
             .args(args);
         command
     }
@@ -572,22 +579,67 @@ fn outside_actions_tick_writes_nothing() {
 }
 
 #[test]
-fn a_token_that_is_not_the_watcher_does_not_pile_up_warnings() {
+fn a_user_token_writes_nothing_and_says_so() {
     let s = Sandbox::new();
     s.github_silent_since_pulse();
-    s.actions(&["tick"])
-        .env("FAKE_USER", "example")
-        .assert()
-        .code(1)
-        .stderr(contains("github.token"));
     for _ in 0..3 {
         s.actions(&["tick"])
             .env("FAKE_USER", "example")
             .assert()
             .code(1)
-            .stderr(contains("増やさない"));
+            .stderr(contains("github.token"));
+    }
+    // 開く前だけでなく、記録と閉じる操作もしない
+    s.add_issue(warning_issue(2, BOT, "Bot", "NONE", "2026-02-01T00:00:00Z"));
+    s.actions(&["tick"])
+        .env("FAKE_USER", "example")
+        .assert()
+        .code(1);
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+#[test]
+fn a_token_whose_owner_stays_hidden_opens_at_most_one_warning() {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    let tick = || {
+        let mut command = s.actions(&["tick"]);
+        command.env("FAKE_USER", "example").env("HIDE_USER", "1");
+        command.assert().code(1)
+    };
+    tick().stderr(contains("github.token"));
+    for _ in 0..3 {
+        tick().stderr(contains("増やさない"));
     }
     assert_eq!(s.writes().len(), 1, "{}", s.calls());
+}
+
+#[test]
+fn an_unknown_token_identity_writes_nothing() {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    s.actions(&["tick"])
+        .env("FAIL", "api user")
+        .assert()
+        .code(4);
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+#[test]
+fn another_bots_record_is_not_counted_and_does_not_pile_up() {
+    let s = overdue();
+    s.write_json(
+        "fake/comments-2",
+        &json!([{"body": format!("{TRIGGER}\n"), "created_at": OLD, "updated_at": OLD,
+                 "author_association": "NONE", "user": {"login": "other-app[bot]", "type": "Bot"}}]),
+    );
+    for _ in 0..2 {
+        s.actions(&["tick"])
+            .assert()
+            .code(1)
+            .stderr(contains("増やさない"));
+    }
+    assert!(s.writes().is_empty(), "{}", s.calls());
 }
 
 #[test]
@@ -891,14 +943,32 @@ fn a_marked_issue_from_an_insider_or_another_bot_blocks_opening() {
 }
 
 #[test]
-fn a_record_by_the_owner_is_not_duplicated_even_on_a_later_page() {
+fn an_insiders_comment_cannot_suppress_the_record() {
     let s = overdue();
-    let comment = |body: String, login: &str| {
+    for association in ["OWNER", "MEMBER", "COLLABORATOR"] {
+        s.write_json(
+            "fake/comments-2",
+            &json!([{"body": format!("{TRIGGER}\n"), "created_at": OLD, "updated_at": OLD,
+                     "author_association": association, "user": {"login": "friend", "type": "User"}}]),
+        );
+        s.actions(&["tick"])
+            .assert()
+            .success()
+            .stdout(contains("に記録しました"));
+        assert_eq!(count(&s, "fake/comments-2"), 2, "{association}");
+    }
+}
+
+#[test]
+fn the_watchers_record_on_a_later_page_is_counted() {
+    let s = overdue();
+    let comment = |body: String, login: &str, kind: &str| {
         json!([{"body": body, "created_at": OLD, "updated_at": OLD,
-                "author_association": "OWNER", "user": {"login": login, "type": "User"}}])
+                "author_association": "NONE", "user": {"login": login, "type": kind}}])
         .to_string()
     };
-    let pages = comment("読んだ".into(), "example") + &comment(format!("{TRIGGER}\n"), "example");
+    let pages =
+        comment("読んだ".into(), "example", "User") + &comment(format!("{TRIGGER}\n"), BOT, "Bot");
     fs::write(s.path("fake/comments-2"), pages).unwrap();
     s.actions(&["tick"])
         .assert()
@@ -925,7 +995,6 @@ fn an_invalid_pulse_does_not_close_the_warning() {
 }
 
 #[test]
-#[ignore = "不具合: github.token 以外の利用者トークンで関係者に見えない（CONTRIBUTOR/NONE）と、警告が実行のたびに増える"]
 fn a_token_that_does_not_look_like_an_insider_does_not_pile_up_warnings() {
     for association in ["CONTRIBUTOR", "NONE"] {
         let s = Sandbox::new();
@@ -937,7 +1006,7 @@ fn a_token_that_does_not_look_like_an_insider_does_not_pile_up_warnings() {
                 .assert()
                 .code(1);
         }
-        assert_eq!(s.writes().len(), 1, "{association}: {}", s.calls());
+        assert!(s.writes().is_empty(), "{association}: {}", s.calls());
     }
 }
 

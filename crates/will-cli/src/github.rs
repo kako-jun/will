@@ -44,8 +44,6 @@ struct IssueComment {
     body: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
-    #[serde(default)]
-    author_association: String,
     user: Option<User>,
 }
 
@@ -208,6 +206,22 @@ impl Platform for GitHub {
         }
     }
 
+    /// `GET /user` は利用者のトークンなら誰かが分かり、Actions の `github.token` では 403 になる。
+    /// 第三者が作れるものは判断に使わないので、外から見張りを止められない。
+    fn ensure_watcher(&self) -> Result<(), CliError> {
+        match gh(&["api", "user"], None) {
+            Ok(out) => {
+                let me: User = serde_json::from_slice(&out).map_err(unreadable)?;
+                Err(CliError::Other(format!(
+                    "GH_TOKEN が利用者 {} のトークンなので、何も書きません。ワークフローの GH_TOKEN は github.token のままにしてください",
+                    me.login
+                )))
+            }
+            Err(CliError::Unavailable(m)) if m.contains("HTTP 403") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn repo_id(&self) -> String {
         format!("github.com/{}", self.repo).to_ascii_lowercase()
     }
@@ -332,13 +346,28 @@ impl Platform for GitHub {
     fn trigger_recorded(&self, warning: u64) -> Result<bool, CliError> {
         let comments: Vec<IssueComment> =
             self.list(&format!("issues/{warning}/comments?per_page=100"))?;
-        Ok(comments.iter().any(|c| {
-            c.body
-                .as_deref()
-                .is_some_and(|b| b.starts_with(TRIGGER_MARKER))
-                && (is_watcher(c.user.as_ref())
-                    || is_insider(&c.author_association, c.user.as_ref()))
-        }))
+        let marked: Vec<&IssueComment> = comments
+            .iter()
+            .filter(|c| {
+                c.body
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with(TRIGGER_MARKER))
+            })
+            .collect();
+        // 記録として数えるのは見張りのものだけ。関係者が先に書いても抑えられない
+        if marked.iter().any(|c| is_watcher(c.user.as_ref())) {
+            return Ok(true);
+        }
+        // 別の bot の資格で動くと、自分の記録を数えられず増え続ける
+        if marked
+            .iter()
+            .any(|c| c.user.as_ref().is_some_and(|u| u.kind == "Bot"))
+        {
+            return Err(CliError::Other(format!(
+                "Issue #{warning} に、見張りではない bot の発動の記録があります。増やさないように、記録しません（ワークフローの GH_TOKEN を確かめてください）"
+            )));
+        }
+        Ok(false)
     }
 
     fn record_trigger(&self, warning: u64, body: &str) -> Result<(), CliError> {

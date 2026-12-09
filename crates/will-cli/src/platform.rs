@@ -60,6 +60,10 @@ pub trait Platform {
     fn may_record(&self) -> Result<(), String> {
         Ok(())
     }
+    /// 書く直前に呼ぶ。見張りでない資格なら失敗する（書くと、数えられない記録が増え続ける）。
+    fn ensure_watcher(&self) -> Result<(), CliError> {
+        Ok(())
+    }
     /// 脈に書き込むリポの名前（`github.com/<owner>/<repo>`、小文字）。
     fn repo_id(&self) -> String;
     /// このリポに書き込む権限が無ければ失敗する。何かを作る前に呼ぶ。

@@ -526,6 +526,7 @@ fn act(platform: &dyn Platform, judged: &Judged, lines: &mut String) -> Result<(
         lines.push_str(&format!("  {reason}\n"));
         return Ok(());
     }
+    platform.ensure_watcher()?;
     for number in stale {
         platform.close_warning(number)?;
         let why = if alive {
