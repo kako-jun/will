@@ -9,7 +9,10 @@ use serde::Deserialize;
 use will_core::pulse::Comment;
 
 use crate::error::CliError;
-use crate::platform::{Platform, Posted, PulseIssue, Watch, PULSE_TITLE, WORKFLOW_FILE};
+use crate::platform::{
+    Platform, Posted, PulseIssue, Warning, Warnings, Watch, PULSE_TITLE, TRIGGER_MARKER,
+    WARNING_MARKER, WARNING_TITLE, WATCHER_LOGIN, WORKFLOW_FILE,
+};
 
 const RAW: &str = "Accept: application/vnd.github.raw+json";
 
@@ -25,11 +28,15 @@ struct Issue {
     author_association: String,
     pull_request: Option<serde_json::Value>,
     user: Option<User>,
+    body: Option<String>,
+    created_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize)]
 struct User {
     login: String,
+    #[serde(default, rename = "type")]
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -37,6 +44,17 @@ struct IssueComment {
     body: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    user: Option<User>,
+}
+
+fn is_watcher(user: Option<&User>) -> bool {
+    user.is_some_and(|u| u.login == WATCHER_LOGIN && u.kind == "Bot")
+}
+
+/// 関係者か bot。公開リポで誰でも作れるものと区別する。
+fn is_insider(association: &str, user: Option<&User>) -> bool {
+    matches!(association, "OWNER" | "MEMBER" | "COLLABORATOR")
+        || user.is_some_and(|u| u.kind == "Bot")
 }
 
 impl GitHub {
@@ -96,9 +114,18 @@ impl GitHub {
         path: &str,
         body: serde_json::Value,
     ) -> Result<T, CliError> {
+        self.send("POST", path, body)
+    }
+
+    fn send<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<T, CliError> {
         let url = format!("repos/{}/{path}", self.repo);
         let out = gh(
-            &["api", "--method", "POST", &url, "--input", "-"],
+            &["api", "--method", method, &url, "--input", "-"],
             Some(body.to_string().as_bytes()),
         )?;
         serde_json::from_slice(&out).map_err(unreadable)
@@ -109,6 +136,25 @@ impl GitHub {
         issues.retain(|i| i.pull_request.is_none() && i.title == PULSE_TITLE);
         issues.sort_by_key(|i| i.number);
         Ok(issues)
+    }
+
+    /// `contents/WILL` の 404 を、何が無いのかが分かる言葉にする。
+    fn explain_missing_will(&self, error: CliError) -> CliError {
+        match &error {
+            CliError::Unavailable(m) if m.contains("HTTP 404") => {}
+            _ => return error,
+        }
+        let url = format!("repos/{}", self.repo);
+        CliError::Unavailable(match gh(&["api", &url], None) {
+            Ok(_) => format!(
+                "github.com/{} の既定ブランチに WILL がありません。`will sign` した WILL を commit して push してください",
+                self.repo
+            ),
+            Err(_) => format!(
+                "github.com/{} を読めません。リポの名前が違うか、読む権限がありません",
+                self.repo
+            ),
+        })
     }
 
     /// 脈を書く先。公開リポでは誰でも同じ題の Issue を作れるので、
@@ -145,6 +191,43 @@ impl Platform for GitHub {
         format!("github.com/{}", self.repo)
     }
 
+    fn owner(&self) -> String {
+        self.repo
+            .split_once('/')
+            .map_or_else(String::new, |(owner, _)| owner.to_string())
+    }
+
+    /// 手元の `gh` は本人として書くので、見張りの記録と見分けられず、増え続ける。
+    fn may_record(&self) -> Result<(), String> {
+        if std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true") {
+            Ok(())
+        } else {
+            Err("GitHub Actions の外なので、警告の Issue や記録は書きません".into())
+        }
+    }
+
+    /// `GET /user` は利用者のトークンなら誰かが分かり、Actions の `github.token` では
+    /// 403「Resource not accessible by integration」になる。レート制限などの 403 は見張りとみなさない。
+    /// 第三者が作れるものは判断に使わないので、外から見張りを止められない。
+    fn ensure_watcher(&self) -> Result<(), CliError> {
+        match gh(&["api", "user"], None) {
+            Ok(out) => {
+                let me: User = serde_json::from_slice(&out).map_err(unreadable)?;
+                Err(CliError::Other(format!(
+                    "GH_TOKEN が利用者 {} のトークンなので、何も書きません。ワークフローの GH_TOKEN は github.token のままにしてください",
+                    me.login
+                )))
+            }
+            Err(CliError::Unavailable(m))
+                if m.contains("HTTP 403")
+                    && m.contains("Resource not accessible by integration") =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn repo_id(&self) -> String {
         format!("github.com/{}", self.repo).to_ascii_lowercase()
     }
@@ -174,7 +257,7 @@ impl Platform for GitHub {
 
     fn read_will(&self) -> Result<String, CliError> {
         let url = format!("repos/{}/contents/WILL", self.repo);
-        let out = gh(&["api", "-H", RAW, &url], None)?;
+        let out = gh(&["api", "-H", RAW, &url], None).map_err(|e| self.explain_missing_will(e))?;
         String::from_utf8(out).map_err(|_| CliError::Uninterpretable("WILL が UTF-8 でない".into()))
     }
 
@@ -230,6 +313,86 @@ impl Platform for GitHub {
         })
     }
 
+    fn warnings(&self) -> Result<Warnings, CliError> {
+        let issues: Vec<Issue> = self.list("issues?state=open&per_page=100")?;
+        let mut warnings = Warnings::default();
+        for issue in issues {
+            let marked = issue.pull_request.is_none()
+                && issue.title == WARNING_TITLE
+                && issue
+                    .body
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with(WARNING_MARKER));
+            if !marked {
+                continue;
+            }
+            if is_watcher(issue.user.as_ref()) {
+                warnings.open.push(warning(&issue)?);
+            } else if is_insider(&issue.author_association, issue.user.as_ref()) {
+                warnings.foreign = Some(issue.number);
+            }
+        }
+        Ok(warnings)
+    }
+
+    fn open_warning(&self, body: &str) -> Result<Warning, CliError> {
+        let issue: Issue = self.post(
+            "issues",
+            serde_json::json!({ "title": WARNING_TITLE, "body": body }),
+        )?;
+        if !is_watcher(issue.user.as_ref()) {
+            return Err(CliError::Other(format!(
+                "警告の Issue #{} を開きましたが、作成者が {WATCHER_LOGIN} ではないため猶予の起点にできません。ワークフローの GH_TOKEN は github.token のままにし、この Issue は閉じてください",
+                issue.number
+            )));
+        }
+        warning(&issue)
+    }
+
+    fn trigger_recorded(&self, warning: u64) -> Result<bool, CliError> {
+        let comments: Vec<IssueComment> =
+            self.list(&format!("issues/{warning}/comments?per_page=100"))?;
+        let marked: Vec<&IssueComment> = comments
+            .iter()
+            .filter(|c| {
+                c.body
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with(TRIGGER_MARKER))
+            })
+            .collect();
+        // 記録として数えるのは見張りのものだけ。関係者が先に書いても抑えられない
+        if marked.iter().any(|c| is_watcher(c.user.as_ref())) {
+            return Ok(true);
+        }
+        // 別の bot の資格で動くと、自分の記録を数えられず増え続ける
+        if marked
+            .iter()
+            .any(|c| c.user.as_ref().is_some_and(|u| u.kind == "Bot"))
+        {
+            return Err(CliError::Other(format!(
+                "Issue #{warning} に、見張りではない bot の発動の記録があります。増やさないように、記録しません（ワークフローの GH_TOKEN を確かめてください）"
+            )));
+        }
+        Ok(false)
+    }
+
+    fn record_trigger(&self, warning: u64, body: &str) -> Result<(), CliError> {
+        let _: IssueComment = self.post(
+            &format!("issues/{warning}/comments"),
+            serde_json::json!({ "body": body }),
+        )?;
+        Ok(())
+    }
+
+    fn close_warning(&self, warning: u64) -> Result<(), CliError> {
+        let _: Issue = self.send(
+            "PATCH",
+            &format!("issues/{warning}"),
+            serde_json::json!({ "state": "closed" }),
+        )?;
+        Ok(())
+    }
+
     fn watch(&self) -> Option<Watch> {
         #[derive(Deserialize)]
         struct Workflow {
@@ -253,6 +416,16 @@ impl Platform for GitHub {
             last_run: runs.workflow_runs.first().map(|r| r.created_at),
         })
     }
+}
+
+fn warning(issue: &Issue) -> Result<Warning, CliError> {
+    let opened_at = issue.created_at.ok_or_else(|| {
+        CliError::Unavailable(format!("Issue #{} の作成時刻がありません", issue.number))
+    })?;
+    Ok(Warning {
+        number: issue.number,
+        opened_at,
+    })
 }
 
 fn unreadable(e: serde_json::Error) -> CliError {

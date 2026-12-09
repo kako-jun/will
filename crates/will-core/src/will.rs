@@ -9,6 +9,8 @@ const FENCE_OPEN: &str = "```will";
 const FENCE_CLOSE: &str = "```";
 const FORMAT: &str = "will/0";
 const MAX_DAYS: i64 = 36_500;
+/// 分単位はテスト用。1日を超える期間は日数で書く。
+const MAX_MINUTES: i64 = 1_440;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WillError {
@@ -24,6 +26,8 @@ pub struct Will {
     pub author: String,
     pub warn_after: TimeDelta,
     pub grace: TimeDelta,
+    /// 分単位の短い期間（テスト用）を含む。
+    pub short: bool,
     pub owned: Vec<Owned>,
 }
 
@@ -71,11 +75,16 @@ struct RawOwned {
 
 /// 署名つきの WILL を読む。解釈と署名の両方が通ったものだけを返す。
 pub fn load(text: &str) -> Result<Will, WillError> {
+    load_with(text, false)
+}
+
+/// `allow_short` は、分単位の短い期間（テスト用）を読むことを呼ぶ側が明示した時だけ真にする。
+pub fn load_with(text: &str, allow_short: bool) -> Result<Will, WillError> {
     require_lf(text)?;
     let (signed, signature) = sig::split(text).ok_or_else(|| {
         WillError::BadSignature("署名がありません（または署名の後に文字があります）".into())
     })?;
-    let will = parse_unsigned(signed)?;
+    let will = parse_unsigned_with(signed, allow_short)?;
     if !sig::verify(
         &will.author,
         sig::NAMESPACE_FILE,
@@ -91,6 +100,10 @@ pub fn load(text: &str) -> Result<Will, WillError> {
 
 /// 署名の部分を除いた本文を読む（`sign` が署名の前に使う）。
 pub fn parse_unsigned(document: &str) -> Result<Will, WillError> {
+    parse_unsigned_with(document, false)
+}
+
+pub fn parse_unsigned_with(document: &str, allow_short: bool) -> Result<Will, WillError> {
     require_lf(document)?;
     let block = machine_block(document).map_err(WillError::Unreadable)?;
     let raw: Raw = toml::from_str(&block).map_err(|e| {
@@ -98,7 +111,7 @@ pub fn parse_unsigned(document: &str) -> Result<Will, WillError> {
             "機械向けの記述を解釈できません（この版が知らないキーや節を含みます）:\n{e}"
         ))
     })?;
-    convert(raw).map_err(WillError::Unreadable)
+    convert(raw, allow_short).map_err(WillError::Unreadable)
 }
 
 /// 署名はバイト列に対するもの。git などが改行を変えると壊れるので、LF 以外は署名もせず読みもしない。
@@ -149,7 +162,7 @@ fn looks_like_will_fence(line: &str) -> bool {
         .is_some_and(|word| word.eq_ignore_ascii_case("will"))
 }
 
-fn convert(raw: Raw) -> Result<Will, String> {
+fn convert(raw: Raw, allow_short: bool) -> Result<Will, String> {
     if raw.format != FORMAT {
         return Err(format!(
             "format = {:?} は知らない版です（使えるのは {FORMAT}）",
@@ -162,8 +175,8 @@ fn convert(raw: Raw) -> Result<Will, String> {
     if sig::parse_ed25519(&raw.author).is_none() {
         return Err("author は ssh-ed25519 の公開鍵です".into());
     }
-    let warn_after = days("warn_after", &raw.pulse.warn_after)?;
-    let grace = days("grace", &raw.pulse.grace)?;
+    let (warn_after, short_warn) = period("warn_after", &raw.pulse.warn_after, allow_short)?;
+    let (grace, short_grace) = period("grace", &raw.pulse.grace, allow_short)?;
 
     let mut owned: Vec<Owned> = Vec::with_capacity(raw.owned.len());
     for item in raw.owned {
@@ -210,6 +223,7 @@ fn convert(raw: Raw) -> Result<Will, String> {
         author: raw.author.trim().to_string(),
         warn_after,
         grace,
+        short: short_warn || short_grace,
         owned,
     })
 }
@@ -222,13 +236,26 @@ fn is_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
-/// 期間は `30d` のような日数だけを受け付ける。
-fn days(name: &str, value: &str) -> Result<TimeDelta, String> {
-    value
-        .strip_suffix('d')
-        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|n| n.parse::<i64>().ok())
-        .filter(|n| (1..=MAX_DAYS).contains(n))
-        .map(TimeDelta::days)
-        .ok_or_else(|| format!("{name} = {value:?} は \"30d\" の形の日数（1d 以上）です"))
+/// 期間は `30d` のような日数。`15m` のような分は、許可された時だけ読む。
+/// 戻り値の真偽は、分単位だったかどうか。
+fn period(name: &str, value: &str, allow_short: bool) -> Result<(TimeDelta, bool), String> {
+    let number = |suffix: char, max: i64| {
+        value
+            .strip_suffix(suffix)
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<i64>().ok())
+            .filter(|n| (1..=max).contains(n))
+    };
+    if let Some(n) = number('d', MAX_DAYS) {
+        return Ok((TimeDelta::days(n), false));
+    }
+    match number('m', MAX_MINUTES) {
+        Some(n) if allow_short => Ok((TimeDelta::minutes(n), true)),
+        Some(_) => Err(format!(
+            "{name} = {value:?} は分単位の短い期間（テスト用）です。--allow-short を付けた時だけ読みます"
+        )),
+        None => Err(format!(
+            "{name} = {value:?} は \"30d\" の形の日数（1d 以上）です"
+        )),
+    }
 }

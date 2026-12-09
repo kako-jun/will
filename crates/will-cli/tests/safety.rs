@@ -53,6 +53,7 @@ impl Sandbox {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GITHUB_REPOSITORY")
             .env_remove("GITHUB_STEP_SUMMARY")
+            .env_remove("GITHUB_ACTIONS")
             .args(args);
         command
     }
@@ -107,6 +108,7 @@ impl Sandbox {
         self.reply("repo", r#"{"permissions":{"push":true}}"#);
         self.reply("user", r#"{"login":"me"}"#);
         self.reply("issues", &format!("[{}]", issue(1, "OWNER")));
+        self.reply("open-issues", "[]");
         self.reply("comments-1", "[]");
         let posted = format!(r#"{{"created_at":"{OLD}","updated_at":"{OLD}"}}"#);
         self.reply("posted-comment", &posted);
@@ -567,18 +569,19 @@ fn a_broken_local_store_is_unknown() {
 }
 
 #[test]
-fn long_silence_stays_a_warning_and_never_fires() {
+fn long_silence_opens_a_warning_first_and_does_not_trigger_in_the_same_run() {
     let s = Sandbox::new();
     s.set_up();
     s.local(&["ping"]).assert().success();
     s.set_now("2200-01-01T00:00:00Z");
-    let before = snapshot(&s.path("store"));
     s.local(&["tick"])
         .assert()
         .success()
         .stdout(contains("状態: 警告"))
-        .stdout(contains("発動もしません"));
-    assert_eq!(snapshot(&s.path("store")), before);
+        .stdout(contains("発動（予行）を").count(0));
+    let store = fs::read_to_string(s.path("store/issues.json")).unwrap();
+    assert!(store.contains("will:warning/0"));
+    assert!(!store.contains("will:triggered"));
 }
 
 #[test]
@@ -638,9 +641,14 @@ fn tick_fails_when_the_summary_cannot_be_written() {
 }
 
 #[test]
-fn workflow_template_has_no_write_permission() {
+fn workflow_template_can_write_issues_only_and_runs_one_at_a_time() {
     let template = include_str!("../../../templates/will.yml");
     assert_eq!(template.matches("permissions:").count(), 1);
-    assert!(template.contains("permissions:\n  contents: read\n  issues: read\n\n"));
-    assert!(!template.contains(": write"));
+    assert!(template.contains("permissions:\n  contents: read\n  issues: write\n\n"));
+    assert_eq!(template.matches(": write").count(), 1);
+    assert!(template.contains("concurrency:\n  group: will-tick\n  cancel-in-progress: false\n"));
+    assert!(template.contains("WILL_ALLOW_SHORT: \"false\""));
+    // 入力はスクリプトに埋め込まず、環境変数で渡す
+    assert_eq!(template.matches("${{ inputs.").count(), 1);
+    assert!(template.contains("AS_OF: ${{ inputs.as_of }}"));
 }

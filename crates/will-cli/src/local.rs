@@ -2,6 +2,7 @@
 //!
 //! `<dir>/WILL` が「既定ブランチの WILL」、`<dir>/issues.json` が Issue とコメント。
 //! `issues.json` の `now` を書くと、その時刻として振る舞う。
+//! 警告の Issue は `author` が見張りの名前のものだけを数える。
 
 use std::path::PathBuf;
 
@@ -10,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use will_core::pulse::Comment;
 
 use crate::error::CliError;
-use crate::platform::{Platform, Posted, PulseIssue, Watch, PULSE_TITLE};
+use crate::platform::{
+    Platform, Posted, PulseIssue, Warning, Warnings, Watch, PULSE_TITLE, TRIGGER_MARKER,
+    WARNING_MARKER, WARNING_TITLE, WATCHER_LOGIN,
+};
 
 pub struct LocalStore {
     dir: PathBuf,
@@ -30,6 +34,14 @@ struct Store {
 struct Issue {
     number: u64,
     title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    body: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    closed: bool,
     #[serde(default)]
     comments: Vec<StoredComment>,
 }
@@ -37,6 +49,8 @@ struct Issue {
 #[derive(Serialize, Deserialize)]
 struct StoredComment {
     body: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    author: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -44,6 +58,18 @@ struct StoredComment {
 impl LocalStore {
     pub fn new(dir: PathBuf, repo: String) -> Self {
         Self { dir, repo }
+    }
+
+    fn next_number(store: &Store) -> u64 {
+        store.issues.iter().map(|i| i.number).max().unwrap_or(0) + 1
+    }
+
+    fn issue_mut(store: &mut Store, number: u64) -> Result<&mut Issue, CliError> {
+        store
+            .issues
+            .iter_mut()
+            .find(|i| i.number == number)
+            .ok_or_else(|| CliError::Unavailable(format!("Issue #{number} がありません")))
     }
 
     fn load(&self) -> Result<Store, CliError> {
@@ -72,6 +98,12 @@ impl Platform for LocalStore {
         )
     }
 
+    fn owner(&self) -> String {
+        self.repo
+            .split_once('/')
+            .map_or_else(String::new, |(owner, _)| owner.to_string())
+    }
+
     fn is_trial(&self) -> bool {
         true
     }
@@ -89,8 +121,16 @@ impl Platform for LocalStore {
 
     fn read_will(&self) -> Result<String, CliError> {
         let path = self.dir.join("WILL");
-        std::fs::read_to_string(&path)
-            .map_err(|e| CliError::Unavailable(format!("{}: {e}", path.display())))
+        std::fs::read_to_string(&path).map_err(|e| {
+            CliError::Unavailable(if e.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "手元の保存先に WILL がありません（push の代わりに {} へ置いてください）",
+                    path.display()
+                )
+            } else {
+                format!("{}: {e}", path.display())
+            })
+        })
     }
 
     fn ensure_pulse_issue(&self) -> Result<PulseIssue, CliError> {
@@ -101,10 +141,14 @@ impl Platform for LocalStore {
                 created: false,
             });
         }
-        let number = store.issues.iter().map(|i| i.number).max().unwrap_or(0) + 1;
+        let number = Self::next_number(&store);
         store.issues.push(Issue {
             number,
             title: PULSE_TITLE.into(),
+            body: String::new(),
+            author: String::new(),
+            created_at: None,
+            closed: false,
             comments: Vec::new(),
         });
         self.save(&store)?;
@@ -144,6 +188,7 @@ impl Platform for LocalStore {
         let number = issue.number;
         issue.comments.push(StoredComment {
             body: body.into(),
+            author: String::new(),
             created_at,
             updated_at: created_at,
         });
@@ -152,6 +197,72 @@ impl Platform for LocalStore {
             issue: number,
             created_at,
         })
+    }
+
+    fn warnings(&self) -> Result<Warnings, CliError> {
+        let mut warnings = Warnings::default();
+        for issue in self.load()?.issues {
+            if issue.closed
+                || issue.title != WARNING_TITLE
+                || !issue.body.starts_with(WARNING_MARKER)
+                || issue.author != WATCHER_LOGIN
+            {
+                continue;
+            }
+            let opened_at = issue.created_at.ok_or_else(|| {
+                CliError::Unavailable(format!("Issue #{} の作成時刻がありません", issue.number))
+            })?;
+            warnings.open.push(Warning {
+                number: issue.number,
+                opened_at,
+            });
+        }
+        Ok(warnings)
+    }
+
+    fn open_warning(&self, body: &str) -> Result<Warning, CliError> {
+        let mut store = self.load()?;
+        let opened_at = store.now.unwrap_or_else(Utc::now);
+        let number = Self::next_number(&store);
+        store.issues.push(Issue {
+            number,
+            title: WARNING_TITLE.into(),
+            body: body.into(),
+            author: WATCHER_LOGIN.into(),
+            created_at: Some(opened_at),
+            closed: false,
+            comments: Vec::new(),
+        });
+        self.save(&store)?;
+        Ok(Warning { number, opened_at })
+    }
+
+    fn trigger_recorded(&self, warning: u64) -> Result<bool, CliError> {
+        let mut store = self.load()?;
+        Ok(Self::issue_mut(&mut store, warning)?
+            .comments
+            .iter()
+            .any(|c| c.author == WATCHER_LOGIN && c.body.starts_with(TRIGGER_MARKER)))
+    }
+
+    fn record_trigger(&self, warning: u64, body: &str) -> Result<(), CliError> {
+        let mut store = self.load()?;
+        let created_at = store.now.unwrap_or_else(Utc::now);
+        Self::issue_mut(&mut store, warning)?
+            .comments
+            .push(StoredComment {
+                body: body.into(),
+                author: WATCHER_LOGIN.into(),
+                created_at,
+                updated_at: created_at,
+            });
+        self.save(&store)
+    }
+
+    fn close_warning(&self, warning: u64) -> Result<(), CliError> {
+        let mut store = self.load()?;
+        Self::issue_mut(&mut store, warning)?.closed = true;
+        self.save(&store)
     }
 
     fn watch(&self) -> Option<Watch> {

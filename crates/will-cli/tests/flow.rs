@@ -32,6 +32,7 @@ fn will(root: &Path, args: &[&str]) -> Command {
         .env("GIT_CEILING_DIRECTORIES", root)
         .env_remove("GITHUB_REPOSITORY")
         .env_remove("GITHUB_STEP_SUMMARY")
+        .env_remove("GITHUB_ACTIONS")
         .args(args);
     command
 }
@@ -136,6 +137,7 @@ case "$*" in
     cat "$FAKE/issue" ;;
   *"issues?state=all"*)
     if [ -f "$FAKE/issue" ]; then printf '[%s]\n' "$(cat "$FAKE/issue")"; else printf '%s\n' '[]'; fi ;;
+  *"issues?state=open"*) printf '%s\n' '[]' ;;
   *"/comments?"*)
     if [ -f "$FAKE/comment" ]; then printf '[%s]\n' "$(cat "$FAKE/comment")"; else printf '%s\n' '[]'; fi ;;
   *"contents/WILL"*) cat "$FAKE/../work/WILL" ;;
