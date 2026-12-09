@@ -14,6 +14,7 @@ use crate::platform::{Platform, Posted, PulseIssue, Watch, PULSE_TITLE};
 
 pub struct LocalStore {
     dir: PathBuf,
+    repo: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -41,8 +42,8 @@ struct StoredComment {
 }
 
 impl LocalStore {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+    pub fn new(dir: PathBuf, repo: String) -> Self {
+        Self { dir, repo }
     }
 
     fn load(&self) -> Result<Store, CliError> {
@@ -69,6 +70,10 @@ impl Platform for LocalStore {
             "手元のファイル {}（GitHub には何も送りません）",
             self.dir.display()
         )
+    }
+
+    fn repo_id(&self) -> String {
+        format!("github.com/{}", self.repo).to_ascii_lowercase()
     }
 
     fn now(&self) -> DateTime<Utc> {

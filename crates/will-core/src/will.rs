@@ -71,6 +71,7 @@ struct RawOwned {
 
 /// 署名つきの WILL を読む。解釈と署名の両方が通ったものだけを返す。
 pub fn load(text: &str) -> Result<Will, WillError> {
+    require_lf(text)?;
     let (signed, signature) = sig::split(text).ok_or_else(|| {
         WillError::BadSignature("署名がありません（または署名の後に文字があります）".into())
     })?;
@@ -90,6 +91,7 @@ pub fn load(text: &str) -> Result<Will, WillError> {
 
 /// 署名の部分を除いた本文を読む（`sign` が署名の前に使う）。
 pub fn parse_unsigned(document: &str) -> Result<Will, WillError> {
+    require_lf(document)?;
     let block = machine_block(document).map_err(WillError::Unreadable)?;
     let raw: Raw = toml::from_str(&block).map_err(|e| {
         WillError::Unreadable(format!(
@@ -97,6 +99,16 @@ pub fn parse_unsigned(document: &str) -> Result<Will, WillError> {
         ))
     })?;
     convert(raw).map_err(WillError::Unreadable)
+}
+
+/// 署名はバイト列に対するもの。git などが改行を変えると壊れるので、LF 以外は署名もせず読みもしない。
+fn require_lf(text: &str) -> Result<(), WillError> {
+    if text.contains('\r') {
+        return Err(WillError::Unreadable(
+            "改行は LF だけです（CR が含まれています）。LF に直して署名し直してください。git が変換する場合は .gitattributes に `WILL text eol=lf` を書きます".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn machine_block(document: &str) -> Result<String, String> {

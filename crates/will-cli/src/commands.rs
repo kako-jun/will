@@ -58,6 +58,26 @@ fn create_new(path: &Path, content: &str) -> Result<bool, CliError> {
     }
 }
 
+/// 中身を置き換える。一時ファイルは毎回違う名前で新しく作るので、既存のファイルや
+/// symlink を開かない。途中で失敗すれば元のファイルはそのまま残る。
+fn replace(path: &Path, content: &str, permissions: std::fs::Permissions) -> Result<(), CliError> {
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".WILL.")
+        .tempfile_in(directory)
+        .map_err(io(path))?;
+    temporary
+        .write_all(content.as_bytes())
+        .and_then(|_| temporary.as_file().set_permissions(permissions))
+        .and_then(|_| temporary.as_file().sync_all())
+        .map_err(io(path))?;
+    temporary.persist(path).map_err(|e| io(path)(e.error))?;
+    Ok(())
+}
+
 fn template(author: &str, repo: &str) -> String {
     format!(
         r#"# WILL
@@ -92,23 +112,24 @@ pub fn init(platform: &dyn Platform, repo: &str, key: Option<PathBuf>) -> Result
     let will_path = root.join("WILL");
     let workflow_path = root.join(".github").join("workflows").join(WORKFLOW_FILE);
 
-    println!("行き先: {}", platform.describe());
+    say!("行き先: {}", platform.describe());
+    platform.ensure_writable()?;
     if create_new(&will_path, &template(&author, repo))? {
-        println!("WILL を作りました（署名はまだです）。");
+        say!("WILL を作りました（署名はまだです）。");
     } else {
-        println!("WILL は既にあるので、変えていません。");
+        say!("WILL は既にあるので、変えていません。");
     }
-    println!("  鍵: {}（ssh-ed25519）", key.display());
+    say!("  鍵: {}（ssh-ed25519）", key.display());
     if create_new(&workflow_path, WORKFLOW)? {
-        println!(
+        say!(
             "  見張り: .github/workflows/{WORKFLOW_FILE} を作りました（毎時 will tick を動かします）"
         );
     } else {
-        println!("  見張り: .github/workflows/{WORKFLOW_FILE} は既にあるので、変えていません");
+        say!("  見張り: .github/workflows/{WORKFLOW_FILE} は既にあるので、変えていません");
     }
     keys::remember(&key)?;
     let issue = platform.ensure_pulse_issue()?;
-    println!(
+    say!(
         "  脈の Issue: 「will: pulse」{}（#{}）",
         if issue.created {
             "を作りました"
@@ -117,12 +138,19 @@ pub fn init(platform: &dyn Platform, repo: &str, key: Option<PathBuf>) -> Result
         },
         issue.number
     );
-    println!("次: WILL を確かめて `will sign`、git commit / push、そして `will ping`");
+    say!("次: WILL を確かめて `will sign`、git commit / push、そして `will ping`");
     Ok(())
 }
 
 pub fn sign(key: Option<PathBuf>) -> Result<(), CliError> {
     let path = root().join("WILL");
+    let metadata = std::fs::symlink_metadata(&path).map_err(io(&path))?;
+    if !metadata.is_file() {
+        return Err(CliError::Other(format!(
+            "{} が通常のファイルではありません（symlink は扱いません）",
+            path.display()
+        )));
+    }
     let text = std::fs::read_to_string(&path).map_err(io(&path))?;
     let body = sig::split(&text).map_or(text.as_str(), |(signed, _)| signed);
     let mut body = body.to_string();
@@ -145,19 +173,16 @@ pub fn sign(key: Option<PathBuf>) -> Result<(), CliError> {
     let signed = format!("{body}{signature}");
     // 書き込む前に、読む側と同じ関数で確かめる
     will::load(&signed)?;
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, &signed)
-        .and_then(|_| std::fs::rename(&temporary, &path))
-        .map_err(io(&path))?;
+    replace(&path, &signed, metadata.permissions())?;
 
-    println!(
+    say!(
         "WILL を読みました: 持ち物 {} 件（保存 {}）",
         parsed.owned.len(),
         parsed.owned.len()
     );
-    println!("署名しました（seq {}）。", parsed.seq);
-    println!("次: git commit / push。既定ブランチに載った WILL が使われます。");
-    println!("注意: この版は WILL の中の秘密らしい文字列を検査しません。公開リポでは目で確かめてください。");
+    say!("署名しました（seq {}）。", parsed.seq);
+    say!("次: git commit / push。既定ブランチに載った WILL が使われます。");
+    say!("注意: この版は WILL の中の秘密らしい文字列を検査しません。公開リポでは目で確かめてください。");
     Ok(())
 }
 
@@ -170,7 +195,12 @@ pub fn ping(platform: &dyn Platform, key: Option<PathBuf>) -> Result<(), CliErro
     getrandom::fill(&mut nonce).map_err(|e| CliError::Other(format!("乱数が取れません: {e}")))?;
     let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
     let claimed = platform.now();
-    let payload = pulse::payload(&pulse::fingerprint(text.as_bytes()), claimed, &nonce);
+    let payload = pulse::payload(
+        &platform.repo_id(),
+        &pulse::fingerprint(text.as_bytes()),
+        claimed,
+        &nonce,
+    );
     let signature = keys::sign(&key, sig::NAMESPACE_PING, payload.as_bytes())?;
     if !sig::verify(
         &parsed.author,
@@ -183,15 +213,15 @@ pub fn ping(platform: &dyn Platform, key: Option<PathBuf>) -> Result<(), CliErro
         ));
     }
 
+    say!("行き先: {}", platform.describe());
     let posted = platform.post_pulse(&format!("{payload}{signature}"))?;
-    println!("行き先: {}", platform.describe());
     if !pulse::within_skew(claimed, posted.created_at) {
         return Err(CliError::Other(format!(
             "脈を送りましたが、手元の時計がサーバーと10分以上ずれているため無効です（サーバーの時刻 {}）。時計を合わせてもう一度送ってください",
             time(posted.created_at)
         )));
     }
-    println!(
+    say!(
         "脈を送りました（Issue #{} のコメント、サーバーの時刻 {}）。",
         posted.issue,
         time(posted.created_at)
@@ -210,7 +240,7 @@ struct Judged {
 fn judge(platform: &dyn Platform) -> Result<Judged, CliError> {
     let text = platform.read_will()?;
     let parsed = will::load(&text)?;
-    let checked = pulse::check(&platform.pulses()?, &parsed.author);
+    let checked = pulse::check(&platform.pulses()?, &parsed.author, &platform.repo_id());
     let now = platform.now();
     let state = evaluate(parsed.warn_after, &checked.accepted, now);
     Ok(Judged {
@@ -268,11 +298,12 @@ fn report(judged: &Judged) -> String {
     let r = checked.rejected;
     if r.total() > 0 {
         lines.push(format!(
-            "  数えなかった脈: {} 件（編集 {} / 形式 {} / 署名 {} / 時刻ずれ {} / 重複 {}）",
+            "  数えなかった脈: {} 件（編集 {} / 形式 {} / 署名 {} / 別のリポ {} / 時刻ずれ {} / 重複 {}）",
             r.total(),
             r.edited,
             r.malformed,
             r.bad_signature,
+            r.other_repo,
             r.skewed,
             r.replayed
         ));
@@ -281,23 +312,23 @@ fn report(judged: &Judged) -> String {
 }
 
 pub fn status(platform: &dyn Platform) -> Result<(), CliError> {
-    println!("行き先: {}", platform.describe());
-    let judged = judge(platform).inspect_err(|_| println!("状態: 不明"))?;
-    print!("{}", report(&judged));
+    say!("行き先: {}", platform.describe());
+    let judged = judge(platform).inspect_err(|_| say!("状態: 不明"))?;
+    say_raw!("{}", report(&judged));
     match platform.watch() {
         Some(watch) => match watch.last_run {
-            Some(run) => println!(
+            Some(run) => say!(
                 "  見張り: 最後の実行 {} 分前（{}）",
                 (judged.now - run).num_minutes().max(0),
                 watch.state
             ),
-            None => println!("  見張り: まだ実行されていません（{}）", watch.state),
+            None => say!("  見張り: まだ実行されていません（{}）", watch.state),
         },
-        None => println!("  見張り: 未取得"),
+        None => say!("  見張り: 未取得"),
     }
     let local = root().join("WILL");
     if std::fs::read_to_string(local).is_ok_and(|t| t != judged.text) {
-        println!("  注意: 手元の WILL は既定ブランチの WILL と違います（判定は既定ブランチの方）");
+        say!("  注意: 手元の WILL は既定ブランチの WILL と違います（判定は既定ブランチの方）");
     }
     Ok(())
 }
@@ -314,16 +345,22 @@ pub fn tick(platform: &dyn Platform) -> Result<(), CliError> {
             .append(true)
             .create(true)
             .open(&path)
-            .and_then(|mut f| write!(f, "### will tick\n\n```text\n{text}```\n"))
+            .and_then(|mut f| {
+                // 字下げのコードは、中身に何が書かれていても抜け出せない
+                writeln!(f, "### will tick\n")?;
+                crate::output::sanitize(&text)
+                    .lines()
+                    .try_for_each(|line| writeln!(f, "    {line}"))
+            })
             .map_err(io(&path))?;
     }
     match result {
         Ok(_) => {
-            print!("{text}");
+            say_raw!("{text}");
             Ok(())
         }
         Err(e) => {
-            println!("状態: 不明（何もしません）");
+            say!("状態: 不明（何もしません）");
             Err(e)
         }
     }
@@ -333,11 +370,11 @@ pub fn tick(platform: &dyn Platform) -> Result<(), CliError> {
 pub fn dry_run(platform: &dyn Platform) -> Result<(), CliError> {
     let text = platform.read_will()?;
     let parsed = will::load(&text)?;
-    println!(
+    say!(
         "対象の WILL: {} の seq {}\n",
         platform.describe(),
         parsed.seq
     );
-    print!("{}", Plan::from_will(&parsed).describe());
+    say_raw!("{}", Plan::from_will(&parsed).describe());
     Ok(())
 }

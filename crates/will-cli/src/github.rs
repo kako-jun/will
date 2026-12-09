@@ -24,6 +24,12 @@ struct Issue {
     #[serde(default)]
     author_association: String,
     pull_request: Option<serde_json::Value>,
+    user: Option<User>,
+}
+
+#[derive(Deserialize)]
+struct User {
+    login: String,
 }
 
 #[derive(Deserialize)]
@@ -105,16 +111,30 @@ impl GitHub {
         Ok(issues)
     }
 
-    /// 脈を書く先。公開リポでは誰でも同じ題の Issue を作れるので、関係者が作ったものだけを使う。
+    /// 脈を書く先。公開リポでは誰でも同じ題の Issue を作れるので、
+    /// 関係者か、いま認証している本人が作ったものだけを使う。
     fn own_pulse_issue(&self) -> Result<Option<u64>, CliError> {
-        Ok(self
-            .pulse_issues()?
-            .into_iter()
+        let issues = self.pulse_issues()?;
+        let trusted = issues.iter().find(|i| {
+            matches!(
+                i.author_association.as_str(),
+                "OWNER" | "MEMBER" | "COLLABORATOR"
+            )
+        });
+        if let Some(issue) = trusted {
+            return Ok(Some(issue.number));
+        }
+        if issues.is_empty() {
+            return Ok(None);
+        }
+        // 組織の非公開メンバーなどは関係者に見えないことがある。作り直して増やさないための確認
+        let me: User = serde_json::from_slice(&gh(&["api", "user"], None)?).map_err(unreadable)?;
+        Ok(issues
+            .iter()
             .find(|i| {
-                matches!(
-                    i.author_association.as_str(),
-                    "OWNER" | "MEMBER" | "COLLABORATOR"
-                )
+                i.user
+                    .as_ref()
+                    .is_some_and(|u| u.login.eq_ignore_ascii_case(&me.login))
             })
             .map(|i| i.number))
     }
@@ -123,6 +143,33 @@ impl GitHub {
 impl Platform for GitHub {
     fn describe(&self) -> String {
         format!("github.com/{}", self.repo)
+    }
+
+    fn repo_id(&self) -> String {
+        format!("github.com/{}", self.repo).to_ascii_lowercase()
+    }
+
+    fn ensure_writable(&self) -> Result<(), CliError> {
+        #[derive(Deserialize)]
+        struct Repository {
+            permissions: Option<Permissions>,
+        }
+        #[derive(Deserialize)]
+        struct Permissions {
+            #[serde(default)]
+            push: bool,
+        }
+        let url = format!("repos/{}", self.repo);
+        let repository: Repository =
+            serde_json::from_slice(&gh(&["api", &url], None)?).map_err(unreadable)?;
+        if repository.permissions.is_some_and(|p| p.push) {
+            Ok(())
+        } else {
+            Err(CliError::Other(format!(
+                "{} に書き込む権限がありません。何も作らずに終了します（--repo や GITHUB_REPOSITORY を確かめてください）",
+                self.describe()
+            )))
+        }
     }
 
     fn read_will(&self) -> Result<String, CliError> {
@@ -138,6 +185,7 @@ impl Platform for GitHub {
                 created: false,
             });
         }
+        self.ensure_writable()?;
         let issue: Issue = self.post(
             "issues",
             serde_json::json!({
@@ -229,6 +277,10 @@ fn gh(args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, CliError> {
     }
     let out = child.wait_with_output().map_err(fail)?;
     if out.status.success() {
+        // どの呼び出しも何かを返すはず。空は「0件」ではなく失敗として扱う
+        if out.stdout.iter().all(u8::is_ascii_whitespace) {
+            return Err(CliError::Unavailable("gh の出力が空です".into()));
+        }
         Ok(out.stdout)
     } else {
         Err(CliError::Unavailable(format!(

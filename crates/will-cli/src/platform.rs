@@ -28,6 +28,12 @@ pub struct Watch {
 pub trait Platform {
     /// 利用者に見せる行き先の名前。
     fn describe(&self) -> String;
+    /// 脈に書き込むリポの名前（`github.com/<owner>/<repo>`、小文字）。
+    fn repo_id(&self) -> String;
+    /// このリポに書き込む権限が無ければ失敗する。何かを作る前に呼ぶ。
+    fn ensure_writable(&self) -> Result<(), CliError> {
+        Ok(())
+    }
     fn now(&self) -> DateTime<Utc> {
         Utc::now()
     }

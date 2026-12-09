@@ -131,6 +131,7 @@ case "$*" in
   *"/comments?"*)
     if [ -f "$FAKE/comment" ]; then echo "[$(cat "$FAKE/comment")]"; else echo '[]'; fi ;;
   *"contents/WILL"*) cat "$FAKE/../work/WILL" ;;
+  "api repos/example/notes") echo '{"permissions":{"push":true}}' ;;
   *) echo "HTTP 404" >&2; exit 1 ;;
 esac
 "#;
@@ -174,4 +175,255 @@ fn github_adapter_writes_only_the_pulse_issue_and_comment() {
             "api --method POST repos/example/notes/issues/1/comments --input -",
         ]
     );
+}
+
+#[test]
+fn sign_does_not_touch_other_files_or_follow_symlinks() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    set_up(root);
+    let work = root.join("work");
+
+    // 以前の固定名の一時ファイルが、通常ファイルでも symlink でも触られない
+    fs::write(work.join("WILL.tmp"), "memo").unwrap();
+    will(root, &["sign"]).assert().success();
+    assert_eq!(fs::read_to_string(work.join("WILL.tmp")).unwrap(), "memo");
+
+    let victim = root.join("victim");
+    fs::write(&victim, "original").unwrap();
+    fs::remove_file(work.join("WILL.tmp")).unwrap();
+    std::os::unix::fs::symlink(&victim, work.join("WILL.tmp")).unwrap();
+    let mode = fs::metadata(work.join("WILL")).unwrap().permissions();
+    will(root, &["sign"]).assert().success();
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "original");
+    let after = fs::symlink_metadata(work.join("WILL")).unwrap();
+    assert!(after.is_file());
+    assert_eq!(after.permissions(), mode);
+
+    // WILL 自体が symlink なら拒む
+    let real = root.join("real-will");
+    fs::rename(work.join("WILL"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, work.join("WILL")).unwrap();
+    let before = fs::read(&real).unwrap();
+    will(root, &["sign"]).assert().code(1);
+    assert_eq!(fs::read(&real).unwrap(), before);
+}
+
+#[test]
+fn failed_sign_leaves_will_unchanged() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    set_up(root);
+    let path = root.join("work/WILL");
+    let before = fs::read(&path).unwrap();
+
+    // 公開鍵はあるが秘密鍵が無いので、ssh-keygen が失敗する
+    fs::remove_file(root.join("key")).unwrap();
+    will(root, &["sign"]).assert().code(1);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::read_dir(root.join("work")).unwrap().count(), 2); // WILL と .github
+}
+
+#[test]
+fn crlf_is_refused_by_sign_and_readers() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    set_up(root);
+    let path = root.join("work/WILL");
+    let crlf = fs::read_to_string(&path).unwrap().replace('\n', "\r\n");
+    fs::write(&path, &crlf).unwrap();
+
+    will(root, &["sign"])
+        .assert()
+        .code(2)
+        .stderr(contains("LF"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), crlf);
+    push(root);
+    local(root, &["status"]).assert().code(2);
+}
+
+#[test]
+fn pulse_is_bound_to_the_repository() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    set_up(root);
+    local(root, &["ping", "--repo", "Example/Notes"])
+        .assert()
+        .success();
+    local(root, &["status", "--repo", "example/notes"])
+        .assert()
+        .success()
+        .stdout(contains("状態: 脈あり"));
+    local(root, &["status", "--repo", "example/other"])
+        .assert()
+        .success()
+        .stdout(contains("状態: 不明"))
+        .stdout(contains("別のリポ 1"));
+}
+
+#[test]
+fn control_characters_are_escaped() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    set_up(root);
+    fs::write(
+        root.join("store/WILL"),
+        "```will\nformat = \"will/0\" \u{1b}]0;x\u{7}\n```\n-----BEGIN SSH SIGNATURE-----\n-----END SSH SIGNATURE-----\n",
+    )
+    .unwrap();
+    let summary = root.join("summary.md");
+    let output = local(root, &["tick"])
+        .env("GITHUB_STEP_SUMMARY", &summary)
+        .assert()
+        .code(2);
+    let stderr = String::from_utf8(output.get_output().stderr.clone()).unwrap();
+    let summary = fs::read_to_string(summary).unwrap();
+    for text in [stderr, summary] {
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{7}'),
+            "{text}"
+        );
+        assert!(text.contains("\\u{1b}"), "{text}");
+    }
+}
+
+#[test]
+fn closed_output_does_not_panic() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    set_up(root);
+    let mut child = Process::new(assert_cmd::cargo::cargo_bin("will"))
+        .current_dir(root.join("work"))
+        .env("HOME", root)
+        .args(["execute", "--dry-run", "--local-store"])
+        .arg(root.join("store"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take()); // 読み手が先に閉じる
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// 権限と Issue の状態を環境変数で変えられる偽の `gh`。
+const STRANGER_GH: &str = r#"#!/bin/sh
+echo "$*" >> "$FAKE/calls"
+case "$*" in
+  *"--method POST"*)
+    cat > /dev/null
+    echo '{"number":9,"title":"will: pulse","author_association":"NONE","user":{"login":"me"}}' > "$FAKE/issue"
+    cat "$FAKE/issue" ;;
+  *"issues?state=all"*)
+    if [ -n "$EMPTY" ]; then exit 0; fi
+    if [ -f "$FAKE/issue" ]; then echo "[$(cat "$FAKE/issue")]"; else echo '[]'; fi ;;
+  "api user") echo '{"login":"Me"}' ;;
+  "api repos/example/notes") echo "{\"permissions\":{\"push\":$PUSH}}" ;;
+  *) echo "HTTP 404" >&2; exit 1 ;;
+esac
+"#;
+
+fn fake_gh(root: &Path, script: &str) -> (std::path::PathBuf, String) {
+    let fake = root.join("fake");
+    fs::create_dir(&fake).unwrap();
+    fs::write(fake.join("gh"), script).unwrap();
+    fs::set_permissions(fake.join("gh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap());
+    (fake, path)
+}
+
+#[test]
+fn init_writes_only_with_permission_and_only_once() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    let (fake, path) = fake_gh(root, STRANGER_GH);
+    let key = root.join("key");
+    let init = |push: &str, empty: &str| {
+        let mut command = will(root, &["init", "--repo", "example/notes", "--key"]);
+        command
+            .arg(&key)
+            .env("PATH", &path)
+            .env("FAKE", &fake)
+            .env("PUSH", push)
+            .env("EMPTY", empty);
+        command.assert()
+    };
+    let posts = || {
+        fs::read_to_string(fake.join("calls"))
+            .unwrap()
+            .matches("--method POST")
+            .count()
+    };
+
+    init("false", "")
+        .code(1)
+        .stdout(contains("github.com/example/notes"));
+    assert_eq!(posts(), 0);
+    assert!(!root.join("work/WILL").exists());
+
+    // 一覧が空出力なら「0件」と見なさず、作らない
+    init("true", "1").code(4);
+    assert_eq!(posts(), 0);
+
+    // 自分が作った Issue が関係者に見えなくても、作り直さない
+    init("true", "").success();
+    init("true", "").success();
+    assert_eq!(posts(), 1);
+}
+
+#[test]
+fn ping_shows_the_destination_before_posting() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    set_up(root);
+    fs::remove_file(root.join("store/issues.json")).unwrap(); // 投稿は失敗する
+    local(root, &["ping"])
+        .assert()
+        .code(1)
+        .stdout(contains("行き先:"));
+}
+
+/// 雛形の版を決める手順を、失敗する `git` と一緒に実際に動かす。
+#[test]
+fn workflow_template_fails_closed_and_can_be_pinned() {
+    let template = include_str!("../../../templates/will.yml");
+    assert!(template.contains("timeout-minutes:"));
+    let script: String = template
+        .split_once("        run: |\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|l| l.starts_with("          "))
+        .map(|l| format!("{}\n", l.trim_start()))
+        .collect();
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("git"), "#!/bin/sh\nexit 128\n").unwrap();
+    fs::set_permissions(dir.path().join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let output = dir.path().join("output");
+    let run = |rev: &str| {
+        Process::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env("PATH", &path)
+            .env("WILL_REV", rev)
+            .env("GITHUB_OUTPUT", &output)
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(!run(""), "ls-remote の失敗で止まる");
+    assert!(!run("main"));
+    assert!(!output.exists());
+    let sha = "0123456789012345678901234567890123456789";
+    assert!(run(sha), "固定した版は ls-remote を使わない");
+    assert_eq!(fs::read_to_string(&output).unwrap(), format!("sha={sha}\n"));
 }

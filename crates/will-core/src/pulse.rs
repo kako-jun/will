@@ -26,13 +26,19 @@ pub struct Rejected {
     pub edited: usize,
     pub malformed: usize,
     pub bad_signature: usize,
+    pub other_repo: usize,
     pub skewed: usize,
     pub replayed: usize,
 }
 
 impl Rejected {
     pub fn total(&self) -> usize {
-        self.edited + self.malformed + self.bad_signature + self.skewed + self.replayed
+        self.edited
+            + self.malformed
+            + self.bad_signature
+            + self.other_repo
+            + self.skewed
+            + self.replayed
     }
 }
 
@@ -51,14 +57,16 @@ pub fn fingerprint(will: &[u8]) -> String {
     format!("sha256:{hex}")
 }
 
-/// 署名の対象になる脈のバイト列。
-pub fn payload(will_fingerprint: &str, time: DateTime<Utc>, nonce: &str) -> String {
+/// 署名の対象になる脈のバイト列。`repo` は `github.com/<owner>/<repo>`。
+/// GitHub の名前は大文字小文字を区別しないので、小文字にそろえる。
+pub fn payload(repo: &str, will_fingerprint: &str, time: DateTime<Utc>, nonce: &str) -> String {
+    let repo = repo.to_ascii_lowercase();
     let time = time.to_rfc3339_opts(SecondsFormat::Secs, true);
-    format!("{HEADER}\n{will_fingerprint}\n{time}\n{nonce}\n")
+    format!("{HEADER}\n{repo}\n{will_fingerprint}\n{time}\n{nonce}\n")
 }
 
 /// 脈のコメントを検査する。脈の形をしていないコメントは数えない。
-pub fn check(comments: &[Comment], author: &str) -> Checked {
+pub fn check(comments: &[Comment], author: &str, repo: &str) -> Checked {
     let mut ordered: Vec<&Comment> = comments
         .iter()
         .filter(|c| c.body.starts_with(PREFIX))
@@ -76,12 +84,14 @@ pub fn check(comments: &[Comment], author: &str) -> Checked {
             result.rejected.malformed += 1;
             continue;
         };
-        let Some((claimed, nonce)) = parse(signed) else {
+        let Some((target, claimed, nonce)) = parse(signed) else {
             result.rejected.malformed += 1;
             continue;
         };
         if !sig::verify(author, sig::NAMESPACE_PING, signed.as_bytes(), signature) {
             result.rejected.bad_signature += 1;
+        } else if !target.eq_ignore_ascii_case(repo) {
+            result.rejected.other_repo += 1;
         } else if !within_skew(claimed, comment.created_at) {
             result.rejected.skewed += 1;
         } else if !nonces.insert(nonce.to_string()) {
@@ -97,14 +107,14 @@ pub fn within_skew(claimed: DateTime<Utc>, server: DateTime<Utc>) -> bool {
     (claimed - server).abs() <= TimeDelta::seconds(MAX_SKEW_SECONDS)
 }
 
-fn parse(signed: &str) -> Option<(DateTime<Utc>, &str)> {
+fn parse(signed: &str) -> Option<(&str, DateTime<Utc>, &str)> {
     let lines: Vec<&str> = signed.strip_suffix('\n')?.split('\n').collect();
-    let &[header, will, time, nonce] = lines.as_slice() else {
+    let &[header, repo, will, time, nonce] = lines.as_slice() else {
         return None;
     };
-    if header != HEADER || !will.starts_with("sha256:") || nonce.is_empty() {
+    if header != HEADER || repo.is_empty() || !will.starts_with("sha256:") || nonce.is_empty() {
         return None;
     }
     let time = DateTime::parse_from_rfc3339(time).ok()?;
-    Some((time.with_timezone(&Utc), nonce))
+    Some((repo, time.with_timezone(&Utc), nonce))
 }

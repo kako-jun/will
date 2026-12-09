@@ -1,5 +1,7 @@
 //! will コマンド（試作）。何も消さず、渡さず、公開しない。
 
+#[macro_use]
+mod output;
 mod commands;
 mod error;
 mod github;
@@ -75,10 +77,10 @@ fn run(cli: Cli) -> Result<(), CliError> {
     }
 
     let (platform, repo): (Box<dyn Platform>, String) = match cli.local_store {
-        Some(dir) => (
-            Box::new(LocalStore::new(dir)),
-            cli.repo.unwrap_or_else(|| "example/example".into()),
-        ),
+        Some(dir) => {
+            let repo = cli.repo.unwrap_or_else(|| "example/example".into());
+            (Box::new(LocalStore::new(dir, repo.clone())), repo)
+        }
         None => {
             let github = GitHub::new(cli.repo)?;
             let repo = github.repo().to_string();
@@ -109,7 +111,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            warn!("{e}");
             ExitCode::from(e.code())
         }
     }

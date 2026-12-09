@@ -11,12 +11,29 @@ permissions:
   contents: read
   issues: read
 
+env:
+  # 使う will の版。40桁のコミット SHA を書くと、その版に固定する。
+  # 空なら毎回このリポの最新を使う（最新が壊れると、見張りも失敗する）。
+  WILL_REV: ""
+
 jobs:
   tick:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - id: source
-        run: echo "sha=$(git ls-remote https://github.com/kako-jun/will HEAD | cut -f1)" >> "$GITHUB_OUTPUT"
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$WILL_REV"
+          if [ -z "$sha" ]; then
+            sha="$(git ls-remote https://github.com/kako-jun/will HEAD | cut -f1)"
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "will の版（40桁のコミット SHA）が決まりません" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache@v4
         with:
