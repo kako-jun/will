@@ -1,21 +1,34 @@
 # will の見張り（試作）。`will init` が利用者のリポの .github/workflows/ に置く。
-# この版の tick は WILL と脈を読んで、状態をジョブの要約に出すだけで、何も書き込まない。
+# tick は WILL と脈を読んで状態を計算し、警告の Issue を開く・閉じる、
+# 発動（予行）をコメントする。何も消さず、渡さず、公開しない。
 name: will
 
 on:
   schedule:
     - cron: "17 * * * *"
   workflow_dispatch:
+    inputs:
+      as_of:
+        description: "この時刻（例 2027-02-15T00:00:00Z）に脈がないとして計算する。何も書かない"
+        required: false
+        default: ""
 
 permissions:
   contents: read
-  issues: read
+  issues: write
+
+# 同時に2つ走ると、警告の Issue が重なりうる
+concurrency:
+  group: will-tick
+  cancel-in-progress: false
 
 env:
   # 見張りが使う will の版。https://github.com/kako-jun/will の40桁のコミット SHA。
   # `will init` が自分のビルド元を書き込む。空のままなら、このワークフローは失敗する。
   # このコミットのコードがあなたのリポで動くので、変えるときは中身を確かめること。
   WILL_REV: ""
+  # 試すときだけ "true"。分単位の短い期間の WILL を読む。
+  WILL_ALLOW_SHORT: "false"
 
 jobs:
   tick:
@@ -38,6 +51,15 @@ jobs:
           key: will-${{ runner.os }}-${{ steps.source.outputs.sha }}
       - if: steps.cache.outputs.cache-hit != 'true'
         run: cargo install --locked --git https://github.com/kako-jun/will --rev "${{ steps.source.outputs.sha }}" will-cli
-      - run: will tick
+      - shell: bash
+        run: |
+          set -euo pipefail
+          args=(tick)
+          if [[ "$WILL_ALLOW_SHORT" == "true" ]]; then args+=(--allow-short); fi
+          # 入力は環境変数で渡し、スクリプトに埋め込まない
+          if [[ -n "$AS_OF" ]]; then args+=("--as-of=$AS_OF"); fi
+          will "${args[@]}"
         env:
+          # github.token のままにする。別のトークンでは、見張りが開いた警告と認識できない
           GH_TOKEN: ${{ github.token }}
+          AS_OF: ${{ inputs.as_of }}

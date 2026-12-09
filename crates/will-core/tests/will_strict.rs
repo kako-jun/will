@@ -3,7 +3,7 @@
 mod common;
 
 use common::{document, signed, Key};
-use will_core::will::{load, parse_unsigned, WillError};
+use will_core::will::{load, load_with, parse_unsigned, parse_unsigned_with, WillError};
 
 /// `from` を `to` に変えた WILL が「解釈できない」になること。
 fn unreadable(author: &str, from: &str, to: &str) {
@@ -320,4 +320,26 @@ fn other_code_blocks_in_the_prose_are_allowed() {
         1,
     );
     assert!(parse_unsigned(&text).is_ok());
+}
+
+#[test]
+fn minute_periods_are_readable_only_when_allowed() {
+    let key = Key::new();
+    let with = |value: &str| {
+        document(&key.public).replacen("grace = \"30d\"", &format!("grace = \"{value}\""), 1)
+    };
+    for value in ["1m", "15m", "1440m"] {
+        unreadable_document(&with(value));
+        let will = parse_unsigned_with(&with(value), true).unwrap();
+        assert!(will.short, "{value}");
+        let signed = signed(&key, &with(value));
+        assert!(matches!(load(&signed), Err(WillError::Unreadable(_))));
+        assert!(load_with(&signed, true).is_ok());
+    }
+    // 許可しても、0・上限超え・他の単位は読まない
+    for value in ["0m", "1441m", "-1m", "1h", "90s", "m", "1.5m"] {
+        assert!(parse_unsigned_with(&with(value), true).is_err(), "{value}");
+    }
+    let days = parse_unsigned_with(&document(&key.public), true).unwrap();
+    assert!(!days.short);
 }

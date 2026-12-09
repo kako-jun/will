@@ -12,6 +12,7 @@ mod platform;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 
 use crate::error::CliError;
@@ -32,6 +33,9 @@ struct Cli {
     /// GitHub の代わりに手元のディレクトリを使う（試し用）
     #[arg(long, global = true, value_name = "DIR")]
     local_store: Option<PathBuf>,
+    /// 分単位の短い期間（テスト用）の WILL を読む・署名する
+    #[arg(long, global = true)]
+    allow_short: bool,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -55,9 +59,17 @@ enum Cmd {
         key: Option<PathBuf>,
     },
     /// いまの状態を表示する
-    Status,
-    /// 見張り（Actions の中で動く）
-    Tick,
+    Status {
+        /// その時刻（RFC3339）に脈がないとして計算する。何も書かない
+        #[arg(long, value_parser = rfc3339)]
+        as_of: Option<DateTime<Utc>>,
+    },
+    /// 見張り（Actions の中で動く）。警告の Issue と発動（予行）の記録を書く
+    Tick {
+        /// その時刻（RFC3339）に脈がないとして計算する。何も書かない
+        #[arg(long, value_parser = rfc3339)]
+        as_of: Option<DateTime<Utc>>,
+    },
     /// 発動の予行
     Execute {
         /// 予行する。この版には実行する機能がないので必須
@@ -66,9 +78,16 @@ enum Cmd {
     },
 }
 
+fn rfc3339(text: &str) -> Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(text)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|e| format!("時刻は 2027-02-15T00:00:00Z の形（RFC3339）です: {e}"))
+}
+
 fn run(cli: Cli) -> Result<(), CliError> {
+    let allow_short = cli.allow_short;
     if let Cmd::Sign { key } = cli.command {
-        return commands::sign(key);
+        return commands::sign(key, allow_short);
     }
     if let Cmd::Execute { dry_run: false } = cli.command {
         return Err(CliError::Other(
@@ -90,10 +109,10 @@ fn run(cli: Cli) -> Result<(), CliError> {
     let platform = platform.as_ref();
     match cli.command {
         Cmd::Init { key } => commands::init(platform, &repo, key),
-        Cmd::Ping { key } => commands::ping(platform, key),
-        Cmd::Status => commands::status(platform),
-        Cmd::Tick => commands::tick(platform),
-        Cmd::Execute { .. } => commands::dry_run(platform),
+        Cmd::Ping { key } => commands::ping(platform, key, allow_short),
+        Cmd::Status { as_of } => commands::status(platform, allow_short, as_of),
+        Cmd::Tick { as_of } => commands::tick(platform, allow_short, as_of),
+        Cmd::Execute { .. } => commands::dry_run(platform, allow_short),
         Cmd::Sign { .. } => unreachable!("sign は上で処理した"),
     }
 }

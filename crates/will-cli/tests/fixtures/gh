@@ -9,9 +9,11 @@ case "$*" in
   *"--method POST"*"/comments"*) cat > /dev/null; reply posted-comment ;;
   *"--method POST"*) cat > /dev/null; reply posted-issue ;;
   *"issues?state=all"*) reply issues ;;
+  *"issues?state=open"*) reply open-issues ;;
   *"/issues/1/comments?"*) reply comments-1 ;;
   *"/issues/2/comments?"*) reply comments-2 ;;
-  *"contents/WILL"*) reply WILL ;;
+  *"contents/WILL"*)
+    if [ -f "$FAKE/WILL" ]; then cat "$FAKE/WILL"; else printf '%s\n' "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
   "api user") reply user ;;
   "api repos/example/notes") reply repo ;;
   *) printf '%s\n' "HTTP 404" >&2; exit 1 ;;

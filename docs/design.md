@@ -26,8 +26,8 @@
 │  status        │ コメント(gh)  │                                                       │
 │  execute       │ ────────────▶ │ GitHub Actions（スケジュール、毎時）                      │
 │   --dry-run    │               │  will tick: WILL と脈を読み、状態を計算する               │
-│                │ ◀──────────── │   ・警告 → Issue「will: warning」を開き、継ぐ人に @ で通知 │
-└────────────────┘  状態（gh）   │   ・発動(予行) → そこに dry-run の文を書き、ラベルを付ける  │
+│                │ ◀──────────── │   ・警告 → Issue「will: warning」を開き、@ で通知         │
+└────────────────┘  状態（gh）   │   ・発動(予行) → そこに dry-run の文をコメントする          │
                                  │  将来: 環境「will-execute」（待機・立会人の承認）を通る     │
                                  │        ジョブが本物の実行をする（試作では dry-run だけ）    │
                                  └───────────────────────────────────────────────────────┘
@@ -89,7 +89,7 @@
 will-core（プラットフォームを知らない）
   ├ WILL の読み取り・厳格な検証・拡張の扱い
   ├ SSHSIG の検証、脈のバイト列
-  ├ evaluate(will, pulses, warning_opened_at, now) -> Status   ← 純粋関数
+  ├ evaluate(warn_after, grace, pulses, warnings_opened_at, now) -> State   ← 純粋関数
   └ Plan と、人の言葉の dry-run 文
 will-cli（`will` コマンド）
   └ trait Platform を通してだけ外と話す
@@ -97,9 +97,10 @@ trait Platform（アダプタ。GitHub / GitLab / 手元のファイル）
   ├ fn read_will(&self) -> Bytes                       WILL を既定ブランチから読む
   ├ fn pulses(&self) -> Vec<Pulse>                     脈: 本文・署名・サーバーの時刻・投稿者
   ├ fn post_pulse(&self, signed: &Pulse)               脈を投稿する（手元から）
-  ├ fn warning(&self) -> Option<Warning>               開いている警告と、その作成時刻
-  ├ fn open_warning(&self, text, mentions) / fn record_trigger(&self, text)
-  ├ fn run_history(&self) -> Option<Vec<Time>>         見張りの実行の記録（取れなければ None）
+  ├ fn warnings(&self) -> Warnings                     見張りが開いた警告と、その作成時刻
+  ├ fn open_warning / close_warning / trigger_recorded / record_trigger
+  ├ fn may_record(&self) -> Result<(), reason>         ここから記録を書いてよいか
+  ├ fn watch(&self) -> Option<Watch>                   見張りの実行の記録（取れなければ None）
   └ （将来）fn request_execution(&self, plan)           環境の承認を通る実行ジョブを起こす
 ```
 
@@ -112,7 +113,7 @@ GitHub と GitLab の対応（試作は GitHub だけ実装。GitLab は境界�
 | 手動・時間を進めた予行 | `workflow_dispatch` の入力 | 手動のパイプライン実行と CI 変数 |
 | 脈の受け口（サーバー時刻） | Issue「will: pulse」のコメントの `created_at` | Issue の note の `created_at` |
 | 警告と通知 | Issue を開き、継ぐ人を @ で呼ぶ（GitHub の通知） | Issue と @（GitLab の通知） |
-| 発動の記録 | 警告 Issue へのコメントとラベル、ジョブの要約 | 同様 |
+| 発動の記録 | 警告 Issue へのコメント、ジョブの要約 | 同様 |
 | 猶予・立会人（将来） | 環境の待機（最長 43,200分＝30日）と承認者（最大6人、自己承認の禁止あり）。**無料・Pro・Team では公開リポだけ**（確認済み）。ワークフローの実行は待機と承認を含め35日で打ち切り（確認済み） | 保護された環境の承認。必要な契約の種類は **未確認** |
 | 実行の資格（将来） | ジョブの `GITHUB_TOKEN`（そのリポのみ）、他の物には GitHub App | CI_JOB_TOKEN、他は project access token（期限の上限は **未確認**） |
 
@@ -366,9 +367,14 @@ stateDiagram-v2
 - **有効な脈が1件も無いときは「不明」**。途絶を数える起点が無いので、WILL を置いただけで一度も `ping` していなければ、何日たっても警告にしない
 - **不明は死亡に数えない**。API の失敗、署名の検証の失敗、WILL が解釈できない、のいずれもその回は何もしない
 - 見張りの実行の記録（`run_history`）は、`will status` に「最後の見張り: N 時間前」と出すためだけに使う。判定には使わない
-- **発動_予行** で試作がすることは、警告 Issue に dry-run の文をコメントし、ラベル `will:triggered-dry-run` を付けることだけ（何も消さず、渡さない）
+- **発動_予行** で試作がすることは、警告 Issue に dry-run の文をコメントすることだけ（何も消さず、渡さない）。ラベルは付けない（GitHub への書き込みを Issue とコメントに限る）
+- **警告として数える Issue**: 開いていて、題が「will: warning」、本文の先頭が目印 `<!-- will:warning/0 -->`、作成者が `github-actions[bot]`（`type` が `Bot`）。利用者はこの名前を取れないので、第三者の同じ題の Issue は根拠にならない。記録のコメントも先頭の目印と作成者（見張り・bot・関係者）を確かめる。同じリポの別のワークフローは同じ作成者になるが、それを置けるのは push できる人だけ
+- **いまの途絶への警告か**: 作成時刻が最後の有効な脈より後で、かつ `warn_at` の60秒前より後（見張りの時計と GitHub の時刻の小さなずれの許容）。そうでない開いた警告は閉じて、開き直す。複数あれば新しい方（発動が遅くなる方）を起点にする
+- 手で閉じられた警告は数えない。次の回で新しく開き、猶予を数え直す
+- **書くのは Actions の中だけ**: 手元の `gh` は本人として書くので、見張りの記録と見分けられず増え続ける。`GITHUB_ACTIONS=true` でなければ `tick` は表示だけする。目印のある開いた Issue が見張り以外の関係者・bot の作成なら、新しい警告を開かずに失敗する（別のトークンを渡した時に増えないように）
+- 通知は本文の `@<リポの持ち主>`。継ぐ人の欄は書式にまだ無い（作業順 3）
 - 中間の状態「休眠」「後見」（#6 の案）は試作では持たない
-- 新しい seq の WILL は、push から `change_cooldown` が過ぎるまで「予告中」で、その間は前の有効な WILL で判定する。警告 Issue が開いている間に push された新しい WILL は、有効な脈が先に来ない限り効かない
+- （未実装・作業順 5。いまは push した WILL の期間がすぐ効くので、警告中に `grace` を短くすると発動の予行が早まる）新しい seq の WILL は、push から `change_cooldown` が過ぎるまで「予告中」で、その間は前の有効な WILL で判定する。警告 Issue が開いている間に push された新しい WILL は、有効な脈が先に来ない限り効かない
 
 ## 6. データ保存
 
@@ -378,7 +384,7 @@ stateDiagram-v2
 |---|---|---|
 | WILL（署名つき） | リポの既定ブランチ。過去の版は git の履歴 | git が保持 |
 | 脈 | Issue「will: pulse」のコメント | **削除しない**。どうしても整理する時も、最新の有効な脈は必ず残す（前の版は古い記録を期限で消す設計で、本人の死後に最後の脈まで消えて判定できなくなる誤りがあった） |
-| 警告・発動の記録 | Issue「will: warning」（作成時刻が猶予の起点）、コメント、ラベル | 削除しない |
+| 警告・発動の記録 | Issue「will: warning」（作成時刻が猶予の起点）とコメント。脈が戻れば閉じる | 削除しない |
 | 見張りの実行の記録 | Actions の実行一覧と、ジョブの要約（`$GITHUB_STEP_SUMMARY`） | プラットフォームの保持期間に従う（判定には使わないので、消えても困らない） |
 | 手元 | `~/.config/will/config.toml`: 鍵の場所だけ。リポは毎回 `--repo`、`GITHUB_REPOSITORY`、`gh repo view` の順で決める | 本人が消してよい |
 
@@ -419,13 +425,19 @@ $ will status --as-of 2027-02-15
 （予行の予行）2027-02-15 の時点で、このあと脈がなければ: 発動（予行）
 ```
 
+上の `init`・`sign`・`status` の例と下の `execute --dry-run` の例には、未実装の項目（予告中の seq、拡張、公開など）が含まれる。`--as-of` の実際の出力は、先頭に「（as-of）…何も書き込みません」が付き、警告の Issue がまだ無ければ「仮に見張りが…開いていれば」という見込みを添える。
+
 見張りの中では `will tick` が動く（人は通常打たない）。出力はジョブの要約と、必要な時だけ Issue へ。
 
 ```console
 $ will tick
-状態: 警告（最後の有効な脈から 30日 2時間）
-  警告 Issue #7 を開き、@heir-a @heir-b に知らせました。
-  脈がなければ 2027-01-15 21:04 UTC に発動（予行）します。
+状態: 警告
+  最後の有効な脈（サーバーの時刻）: 2026-12-09 21:04:12 UTC（30日 2時間 0分前）
+  2027-01-08 21:04:12 UTC から警告の状態です
+  警告の Issue はまだありません。猶予は、見張りが Issue を開いた時刻から数えます
+  期間: 警告まで 30日 / その後の猶予 30日
+  WILL: seq 1、署名 有効
+  警告の Issue #7 を開きました。猶予は 2027-01-08 23:04:12 UTC から 30日 です
 ```
 
 `execute --dry-run` は件数でなく、人の言葉で「発動した後の世界」を見せる（#11 の案）。
@@ -482,7 +494,7 @@ $ will execute --dry-run
 
 `init` は、対象のリポに書き込む権限（push）を確かめてから何かを作る。`init` と `ping` は、書き込む前に行き先のリポを表示する。
 
-終了コード: 0 = 正常、2 = WILL が解釈できない、3 = 署名が無効、4 = プラットフォームに届かない（不明）。`--json` で同じ内容を機械向けに出す。`--as-of <RFC3339>` は「その時刻に脈が来ていなければ」を計算するだけで、何も書かない。
+終了コード: 0 = 正常、2 = WILL が解釈できない、3 = 署名が無効、4 = プラットフォームに届かない（不明）。`--json`（未実装）で同じ内容を機械向けに出す。`--as-of <RFC3339>` は「その時刻に脈が来ていなければ」を計算するだけで、何も書かない。
 
 ## 8. 本物の実行を足すための境界
 
@@ -524,7 +536,7 @@ $ will execute --dry-run
 
 **プラットフォーム上の予行（時間を縮める）**
 - `workflow_dispatch` に入力 `as_of`（未来の時刻）を持たせる。`as_of` がある実行は **計算と要約の表示だけ** で、Issue を開かない・書かない。「60日後に脈がなければどうなるか」を数秒で見られる
-- 使い捨ての公開リポに、短い期間（`warn_after = "15m"`, `grace = "15m"`）の WILL を置き、5分間隔のスケジュールで、脈あり → 警告 Issue → 発動（予行）のコメント → 脈で戻る、を実際に通す。短い期間は `will sign --allow-short` でしか署名できず、`status` と Issue に「テスト用の短い期間」と必ず出す
+- 使い捨ての公開リポに、短い期間（`warn_after = "15m"`, `grace = "15m"`）の WILL を置き、5分間隔のスケジュールで、脈あり → 警告 Issue → 発動（予行）のコメント → 脈で戻る、を実際に通す。分単位（`1m`〜`1440m`）は `--allow-short` を付けた時だけ読む（`sign` / `ping` / `status` / `tick` / `execute --dry-run` のすべて。ワークフローは `WILL_ALLOW_SHORT: "true"`）。付けなければ「解釈できない」。`status` と Issue には「テスト用の短い期間」と必ず出す
 - 2.2 の停止条件の実機確認（60日の観察）は、この使い捨てリポで並行して行う
 
 **完了判定（実機）**: 使い捨てリポで上の golden path を目で確かめる（Issue の通知が継ぐ人役のアカウントに届くことも）。サーバーは起動しない構成なので、手元に残るプロセスはない
@@ -532,7 +544,7 @@ $ will execute --dry-run
 ## 11. 作業順（1つずつ PR にできる粒度）
 
 1. **最小の縦切り（最初の PR）**: Cargo workspace（`will-core`、`will-cli`）と ci.yml。`init`（ワークフローと脈の Issue を作る）・`sign`（ssh-keygen を呼ぶ）・`ping`（gh でコメント）・`tick`（脈を読み、脈あり／警告を計算してジョブの要約に出すだけ。Issue はまだ開かない）・`status`。行き先は `preserve` 1種類だけ、dry-run の文も1種類。使い捨てリポで init → sign → push → ping → Actions の要約に「脈あり」が出るまでを確かめる
-2. **判定の完成**: 警告 Issue を開く・@ で知らせる・閉じる、発動（予行）のコメントとラベル、`--as-of`、`workflow_dispatch` の `as_of`、不明の扱い、編集されたコメントの除外
+2. **判定の完成**（実装済み。実際の GitHub での一周は未確認）: 警告 Issue を開く・@ で知らせる・閉じる、発動（予行）のコメント、`--as-of`、`workflow_dispatch` の `as_of`、短い期間、不明の扱い、編集されたコメントの除外
 3. **WILL の書式の完成**: `[[owned]]` / `[[rented]]` / `[[stanch]]`（順序の検証）/ `[family]` / `[ext.*]`（critical）、秘密らしい文字列の検出、`human_digest`
 4. **行き先ごとの dry-run の文**: 継ぐ・公開（ファイル数、`gh` で Issue/PR 数、gitleaks を呼ぶ。無ければ「未検査」）・保存・緩める（git の履歴から他の貢献者を数える）・畳む、止血、お願い、法的な注意
 5. **WILL の書き換えの安全**: seq の最大値（git の履歴から）、`change_cooldown`、変更の通知と差分。あわせて 2.2 の60日の実機観察を始める（結果は Issue に記録）
