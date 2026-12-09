@@ -206,7 +206,8 @@ impl Platform for GitHub {
         }
     }
 
-    /// `GET /user` は利用者のトークンなら誰かが分かり、Actions の `github.token` では 403 になる。
+    /// `GET /user` は利用者のトークンなら誰かが分かり、Actions の `github.token` では
+    /// 403「Resource not accessible by integration」になる。レート制限などの 403 は見張りとみなさない。
     /// 第三者が作れるものは判断に使わないので、外から見張りを止められない。
     fn ensure_watcher(&self) -> Result<(), CliError> {
         match gh(&["api", "user"], None) {
@@ -217,7 +218,12 @@ impl Platform for GitHub {
                     me.login
                 )))
             }
-            Err(CliError::Unavailable(m)) if m.contains("HTTP 403") => Ok(()),
+            Err(CliError::Unavailable(m))
+                if m.contains("HTTP 403")
+                    && m.contains("Resource not accessible by integration") =>
+            {
+                Ok(())
+            }
             Err(e) => Err(e),
         }
     }

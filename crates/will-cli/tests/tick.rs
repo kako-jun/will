@@ -57,6 +57,7 @@ case "$*" in
     jq --argjson n "$n" 'map(if .number == $n then .state = "closed" else . end)' "$FAKE/issues" > "$FAKE/tmp" && mv "$FAKE/tmp" "$FAKE/issues"
     jq --argjson n "$n" '.[] | select(.number == $n)' "$FAKE/issues" ;;
   "api user")
+    if [ -n "$USER_ERROR" ]; then printf '%s\n' "$USER_ERROR" >&2; exit 1; fi
     if [ "$kind" = User ] && [ -z "$HIDE_USER" ]; then
       printf '{"login":"%s"}\n' "$login"
     else
@@ -157,6 +158,7 @@ impl Sandbox {
             .env_remove("FAIL")
             .env_remove("LOSE")
             .env_remove("HIDE_USER")
+            .env_remove("USER_ERROR")
             .args(args);
         command
     }
@@ -623,6 +625,25 @@ fn an_unknown_token_identity_writes_nothing() {
         .assert()
         .code(4);
     assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+#[test]
+fn a_rate_limit_or_another_403_is_not_taken_for_the_watcher() {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    for error in [
+        "gh: API rate limit exceeded for installation ID 1. (HTTP 403)",
+        "gh: You have exceeded a secondary rate limit. (HTTP 403)",
+        "gh: Too Many Requests (HTTP 429)",
+        "gh: Forbidden (HTTP 403)",
+        "gh: Resource not accessible by integration (HTTP 500)",
+    ] {
+        s.actions(&["tick"])
+            .env("USER_ERROR", error)
+            .assert()
+            .code(4);
+        assert!(s.writes().is_empty(), "{error}: {}", s.calls());
+    }
 }
 
 #[test]
