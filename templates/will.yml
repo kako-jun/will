@@ -1,0 +1,43 @@
+# will の見張り（試作）。`will init` が利用者のリポの .github/workflows/ に置く。
+# この版の tick は WILL と脈を読んで、状態をジョブの要約に出すだけで、何も書き込まない。
+name: will
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+env:
+  # 見張りが使う will の版。https://github.com/kako-jun/will の40桁のコミット SHA。
+  # `will init` が自分のビルド元を書き込む。空のままなら、このワークフローは失敗する。
+  # このコミットのコードがあなたのリポで動くので、変えるときは中身を確かめること。
+  WILL_REV: ""
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$WILL_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "WILL_REV に kako-jun/will の40桁のコミット SHA を書いてください" >&2
+            exit 1
+          fi
+          echo "sha=$WILL_REV" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/will
+          key: will-${{ runner.os }}-${{ steps.source.outputs.sha }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/kako-jun/will --rev "${{ steps.source.outputs.sha }}" will-cli
+      - run: will tick
+        env:
+          GH_TOKEN: ${{ github.token }}
