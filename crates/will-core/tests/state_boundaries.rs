@@ -158,3 +158,17 @@ fn the_newest_current_warning_is_the_starting_point() {
         ));
     }
 }
+
+#[test]
+fn with_a_one_minute_period_a_warning_at_the_pulse_itself_does_not_count() {
+    let last = at("2026-01-01T00:00:00Z");
+    let minute = TimeDelta::minutes(1);
+    // 時計の許容（60秒）が最後の脈まで届いても、脈と同時かそれ以前の警告は数えない
+    let state = |offset| {
+        let opened = last + TimeDelta::seconds(offset);
+        evaluate(minute, minute, &[last], &[opened], last + DAY)
+    };
+    assert!(matches!(state(-1), State::Warning { warned: None, .. }));
+    assert!(matches!(state(0), State::Warning { warned: None, .. }));
+    assert!(matches!(state(1), State::Triggered { .. }));
+}

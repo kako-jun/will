@@ -29,6 +29,15 @@ kind=Bot
 assoc=CONTRIBUTOR
 if [ "$login" != "github-actions[bot]" ]; then kind=User; assoc=OWNER; fi
 number() { printf '%s\n' "$1" | sed 's,.*/issues/\([0-9]*\).*,\1,'; }
+assoc=${FAKE_ASSOC:-$assoc}
+# 失敗の注入。FAIL は何もせず失敗、LOSE は書き込みを済ませてから応答だけ失う
+if [ -n "$FAIL" ]; then
+  case "$*" in *"$FAIL"*) cat > /dev/null; printf '%s\n' "HTTP 500" >&2; exit 1 ;; esac
+fi
+reply() {
+  if [ -n "$LOSE" ]; then printf '%s\n' "HTTP 502" >&2; exit 1; fi
+  cat "$FAKE/new"
+}
 case "$*" in
   *"--method POST"*"/comments"*)
     n=$(number "$4")
@@ -36,12 +45,12 @@ case "$*" in
     jq --arg t "$now" --arg l "$login" --arg k "$kind" --arg a "$assoc" \
       '. + {created_at: $t, updated_at: $t, author_association: $a, user: {login: $l, type: $k}}' > "$FAKE/new"
     jq --slurpfile c "$FAKE/new" '. + $c' "$FAKE/comments-$n" > "$FAKE/tmp" && mv "$FAKE/tmp" "$FAKE/comments-$n"
-    cat "$FAKE/new" ;;
+    reply ;;
   *"--method POST"*)
     jq --slurpfile all "$FAKE/issues" --arg t "$now" --arg l "$login" --arg k "$kind" --arg a "$assoc" \
       '. + {number: (([$all[0][].number] | max // 0) + 1), state: "open", created_at: $t, author_association: $a, user: {login: $l, type: $k}}' > "$FAKE/new"
     jq --slurpfile i "$FAKE/new" '. + $i' "$FAKE/issues" > "$FAKE/tmp" && mv "$FAKE/tmp" "$FAKE/issues"
-    cat "$FAKE/new" ;;
+    reply ;;
   *"--method PATCH"*)
     n=$(number "$4")
     cat > /dev/null
@@ -138,6 +147,9 @@ impl Sandbox {
             .env("FAKE", self.path("fake"))
             .env_remove("FAKE_USER")
             .env_remove("NO_REPO")
+            .env_remove("FAKE_ASSOC")
+            .env_remove("FAIL")
+            .env_remove("LOSE")
             .args(args);
         command
     }
@@ -651,5 +663,430 @@ fn a_missing_will_is_explained_in_words() {
         .assert()
         .code(4)
         .stderr(contains("読めません。リポの名前"));
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+// ---- 部分失敗と再実行 ----
+
+const OLD: &str = "2026-02-01T00:00:00Z";
+const OPEN: &str = "api --method POST repos/example/notes/issues --input -";
+const RECORD: &str = "api --method POST repos/example/notes/issues/2/comments --input -";
+
+fn count(s: &Sandbox, name: &str) -> usize {
+    s.read_json(name).as_array().unwrap().len()
+}
+
+/// 偽の GitHub に、猶予の過ぎた見張りの警告（#2）がある状態。
+fn overdue() -> Sandbox {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    s.add_issue(warning_issue(2, BOT, "Bot", "NONE", OLD));
+    s
+}
+
+#[test]
+fn a_warning_that_failed_to_open_is_opened_once_later() {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    s.actions(&["tick"])
+        .env("FAIL", "--method POST")
+        .assert()
+        .code(4)
+        .stdout(contains("書き込みを中断しました"));
+    assert_eq!(count(&s, "fake/issues"), 1);
+    for _ in 0..2 {
+        s.actions(&["tick"]).assert().success();
+    }
+    assert_eq!(count(&s, "fake/issues"), 2);
+}
+
+#[test]
+fn a_warning_opened_without_a_reply_is_not_opened_again() {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    s.actions(&["tick"]).env("LOSE", "1").assert().code(4);
+    s.actions(&["tick"])
+        .assert()
+        .success()
+        .stdout(contains("状態: 警告"));
+    assert_eq!(count(&s, "fake/issues"), 2);
+    assert_eq!(s.writes(), [OPEN]);
+}
+
+#[test]
+fn a_failed_record_is_retried_and_kept_to_one() {
+    let s = overdue();
+    s.actions(&["tick"])
+        .env("FAIL", "--method POST")
+        .assert()
+        .code(4);
+    assert!(!s.path("fake/comments-2").exists());
+    for _ in 0..2 {
+        s.actions(&["tick"]).assert().success();
+    }
+    assert_eq!(count(&s, "fake/comments-2"), 1);
+    assert_eq!(count(&s, "fake/issues"), 2);
+}
+
+#[test]
+fn a_record_posted_without_a_reply_is_not_posted_again() {
+    let s = overdue();
+    s.actions(&["tick"]).env("LOSE", "1").assert().code(4);
+    s.actions(&["tick"])
+        .assert()
+        .success()
+        .stdout(contains("記録済み"));
+    assert_eq!(count(&s, "fake/comments-2"), 1);
+}
+
+#[test]
+fn a_close_that_failed_halfway_is_finished_by_the_next_run() {
+    let s = overdue();
+    s.add_issue(warning_issue(3, BOT, "Bot", "NONE", "2026-02-02T00:00:00Z"));
+    s.laptop(&["ping", "--key"])
+        .arg(s.path("key"))
+        .assert()
+        .success();
+    s.actions(&["tick"])
+        .env("FAIL", "PATCH repos/example/notes/issues/3 ")
+        .assert()
+        .code(4);
+    let states = || {
+        let issues = s.read_json("fake/issues");
+        [issues[1]["state"].clone(), issues[2]["state"].clone()]
+    };
+    assert_eq!(states(), [json!("closed"), json!("open")]);
+    s.actions(&["tick"]).assert().success();
+    assert_eq!(states(), [json!("closed"), json!("closed")]);
+}
+
+#[test]
+fn a_stale_warning_that_cannot_be_closed_stops_before_opening_a_new_one() {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    // 最後の脈より前の警告
+    s.add_issue(warning_issue(2, BOT, "Bot", "NONE", "2025-01-01T00:00:00Z"));
+    s.actions(&["tick"])
+        .env("FAIL", "--method PATCH")
+        .assert()
+        .code(4);
+    assert_eq!(count(&s, "fake/issues"), 2);
+    assert!(!s.writes().iter().any(|w| w.contains("POST")));
+}
+
+// ---- 読めないときは書かない ----
+
+#[test]
+fn nothing_is_written_when_any_read_fails() {
+    let s = overdue();
+    for fail in [
+        "contents/WILL",
+        "issues?state=all",
+        "issues/1/comments?",
+        "issues?state=open",
+        "issues/2/comments?",
+    ] {
+        s.actions(&["tick"]).env("FAIL", fail).assert().code(4);
+        assert!(s.writes().is_empty(), "{fail}: {}", s.calls());
+    }
+}
+
+#[test]
+fn a_warning_without_a_creation_time_stops_everything() {
+    let s = overdue();
+    let mut issues = s.read_json("fake/issues");
+    issues[1].as_object_mut().unwrap().remove("created_at");
+    s.write_json("fake/issues", &issues);
+    s.actions(&["tick"]).assert().code(4);
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+#[test]
+fn a_tampered_will_leaves_open_warnings_alone() {
+    let s = overdue();
+    let will = fs::read_to_string(s.path("fake/WILL")).unwrap();
+    fs::write(s.path("fake/WILL"), will.replacen("30d", "1d", 1)).unwrap();
+    s.actions(&["tick"]).assert().code(3);
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+// ---- 書いてよい場所 ----
+
+#[test]
+fn only_the_exact_actions_flag_allows_writing() {
+    let s = overdue();
+    for value in ["", "false", "TRUE", "1"] {
+        s.laptop(&["tick"])
+            .env("GITHUB_ACTIONS", value)
+            .assert()
+            .success()
+            .stdout(contains("書きません"));
+    }
+    // 読むだけのコマンドは、Actions の中でも書かない
+    s.actions(&["status"]).assert().success();
+    s.actions(&["execute", "--dry-run"]).assert().success();
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+// ---- 閉じた・編集した・複数の警告、他の作成者 ----
+
+#[test]
+fn a_closed_or_edited_warning_is_not_evidence_and_grace_restarts() {
+    let cases: [(&str, &str); 3] = [
+        ("state", "closed"),
+        ("title", "will: warning (読んだ)"),
+        ("body", "読んだ\n<!-- will:warning/0 -->\n"),
+    ];
+    for (field, value) in cases {
+        let s = overdue();
+        let mut issues = s.read_json("fake/issues");
+        issues[1][field] = json!(value);
+        s.write_json("fake/issues", &issues);
+        s.actions(&["tick"])
+            .assert()
+            .success()
+            .stdout(contains("状態: 警告"))
+            .stdout(contains("#3 を開きました"));
+        assert_eq!(s.writes(), [OPEN], "{field}");
+    }
+}
+
+#[test]
+fn a_warning_with_text_appended_by_the_web_editor_still_counts() {
+    let s = overdue();
+    let mut issues = s.read_json("fake/issues");
+    issues[1]["body"] = json!(format!("{MARKER}\r\n追記\r\n"));
+    s.write_json("fake/issues", &issues);
+    s.actions(&["tick"]).assert().success();
+    assert_eq!(s.writes(), [RECORD]);
+}
+
+#[test]
+fn the_newest_of_several_warnings_delays_the_record() {
+    let s = overdue();
+    let now = text(Utc::now());
+    s.add_issue(warning_issue(3, BOT, "Bot", "NONE", &now));
+    s.actions(&["tick"])
+        .assert()
+        .success()
+        .stdout(contains("状態: 警告"))
+        .stdout(contains("警告の Issue #3"));
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+#[test]
+fn a_marked_issue_from_an_insider_or_another_bot_blocks_opening() {
+    for (login, kind, association) in [
+        ("example", "User", "OWNER"),
+        ("friend", "User", "MEMBER"),
+        ("friend", "User", "COLLABORATOR"),
+        ("other-app[bot]", "Bot", "NONE"),
+    ] {
+        let s = Sandbox::new();
+        s.github_silent_since_pulse();
+        s.add_issue(warning_issue(2, login, kind, association, OLD));
+        s.actions(&["tick"]).assert().code(1).stderr(contains("#2"));
+        assert!(s.writes().is_empty(), "{login}: {}", s.calls());
+    }
+}
+
+#[test]
+fn a_record_by_the_owner_is_not_duplicated_even_on_a_later_page() {
+    let s = overdue();
+    let comment = |body: String, login: &str| {
+        json!([{"body": body, "created_at": OLD, "updated_at": OLD,
+                "author_association": "OWNER", "user": {"login": login, "type": "User"}}])
+        .to_string()
+    };
+    let pages = comment("読んだ".into(), "example") + &comment(format!("{TRIGGER}\n"), "example");
+    fs::write(s.path("fake/comments-2"), pages).unwrap();
+    s.actions(&["tick"])
+        .assert()
+        .success()
+        .stdout(contains("記録済み"));
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+#[test]
+fn an_invalid_pulse_does_not_close_the_warning() {
+    let s = overdue();
+    let mut comments = s.read_json("fake/comments-1");
+    let now = text(Utc::now());
+    comments
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"body": "生きてます", "created_at": now, "updated_at": now}));
+    s.write_json("fake/comments-1", &comments);
+    s.actions(&["tick"])
+        .assert()
+        .success()
+        .stdout(contains("状態: 発動（予行）"));
+    assert_eq!(s.writes(), [RECORD]);
+}
+
+#[test]
+#[ignore = "不具合: github.token 以外の利用者トークンで関係者に見えない（CONTRIBUTOR/NONE）と、警告が実行のたびに増える"]
+fn a_token_that_does_not_look_like_an_insider_does_not_pile_up_warnings() {
+    for association in ["CONTRIBUTOR", "NONE"] {
+        let s = Sandbox::new();
+        s.github_silent_since_pulse();
+        for _ in 0..3 {
+            s.actions(&["tick"])
+                .env("FAKE_USER", "member")
+                .env("FAKE_ASSOC", association)
+                .assert()
+                .code(1);
+        }
+        assert_eq!(s.writes().len(), 1, "{association}: {}", s.calls());
+    }
+}
+
+// ---- 短い期間 ----
+
+#[test]
+fn allowed_short_periods_work_for_every_command_and_are_labelled() {
+    let s = Sandbox::new();
+    s.set_periods("15m", "30d");
+    s.sign(&["--allow-short"]);
+    s.github_silent_since_pulse();
+    s.add_issue(warning_issue(2, BOT, "Bot", "NONE", OLD));
+    s.actions(&["status", "--allow-short"])
+        .assert()
+        .success()
+        .stdout(contains("テスト用の短い期間"));
+    s.actions(&["execute", "--dry-run", "--allow-short"])
+        .assert()
+        .success();
+    s.actions(&["tick", "--allow-short"]).assert().success();
+    assert!(s.read_json("fake/comments-2")[0]["body"]
+        .as_str()
+        .unwrap()
+        .contains("テスト用の短い期間"));
+    // 許可を外した見張りは、開いた警告があっても何も書かない
+    s.actions(&["ping", "--allow-short", "--key"])
+        .arg(s.path("key"))
+        .assert()
+        .success();
+    let before = s.writes().len();
+    s.actions(&["tick"]).assert().code(2);
+    assert_eq!(s.writes().len(), before);
+}
+
+// ---- ひな形の bash ----
+
+/// ひな形の `run: |` の中身を、順に取り出す。
+fn template_scripts() -> Vec<String> {
+    let template = include_str!("../../../templates/will.yml");
+    let mut scripts = Vec::new();
+    let mut lines = template.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.trim() != "run: |" {
+            continue;
+        }
+        let mut script = String::new();
+        while let Some(body) = lines.peek().and_then(|l| l.strip_prefix("          ")) {
+            script.push_str(body);
+            script.push('\n');
+            lines.next();
+        }
+        scripts.push(script);
+    }
+    scripts
+}
+
+#[test]
+fn the_last_step_passes_inputs_as_single_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("will");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nfor a in \"$@\"; do printf '<%s>' \"$a\"; done\nexit \"${CODE:-0}\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = template_scripts().pop().unwrap();
+    let run = |allow: &str, as_of: &str, code: &str| {
+        let output = Process::new("bash")
+            .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script])
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .env("HOME", dir.path())
+            .env("WILL_ALLOW_SHORT", allow)
+            .env("AS_OF", as_of)
+            .env("CODE", code)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            output.status.code().unwrap(),
+        )
+    };
+    assert_eq!(run("false", "", "0"), ("<tick>".into(), 0));
+    assert_eq!(run("true", "", "0"), ("<tick><--allow-short>".into(), 0));
+    for not_true in ["", "TRUE", "yes", "true "] {
+        assert_eq!(run(not_true, "", "0").0, "<tick>", "{not_true:?}");
+    }
+    for value in [
+        "2027-02-15T00:00:00Z",
+        "x --allow-short",
+        "--help",
+        "$(touch pwned)",
+        "`touch pwned`",
+        "\"; touch pwned; \"",
+        "a\ntouch pwned",
+        "*",
+        " ",
+    ] {
+        assert_eq!(
+            run("false", value, "0"),
+            (format!("<tick><--as-of={value}>"), 0)
+        );
+    }
+    assert!(!dir.path().join("pwned").exists());
+    // will の失敗はステップの失敗になる
+    assert_eq!(run("false", "", "4").1, 4);
+}
+
+#[test]
+fn the_last_step_with_the_real_binary_never_writes_for_any_as_of_input() {
+    let s = overdue();
+    let script = template_scripts().pop().unwrap();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_will"));
+    let path = format!(
+        "{}:{}:{}",
+        binary.parent().unwrap().display(),
+        s.path("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    for (value, code) in [
+        ("2027-02-15T00:00:00Z", 0),
+        ("--help", 1),
+        ("2027-02-15T00:00:00Z --allow-short", 1),
+        (" ", 1),
+        ("2027-02-15", 1),
+    ] {
+        let status = Process::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .current_dir(s.path("work"))
+            .env("PATH", &path)
+            .env("HOME", s.dir.path())
+            .env("XDG_CONFIG_HOME", s.path("config"))
+            .env("FAKE", s.path("fake"))
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_REPOSITORY", "example/notes")
+            .env("GIT_CEILING_DIRECTORIES", s.dir.path())
+            .env_remove("GITHUB_STEP_SUMMARY")
+            .env_remove("FAKE_USER")
+            .env_remove("FAKE_ASSOC")
+            .env_remove("FAIL")
+            .env_remove("LOSE")
+            .env("WILL_ALLOW_SHORT", "false")
+            .env("AS_OF", value)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code), "{value:?}");
+    }
     assert!(s.writes().is_empty(), "{}", s.calls());
 }
