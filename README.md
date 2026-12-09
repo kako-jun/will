@@ -59,17 +59,23 @@ $ will execute --dry-run
 
 判定に使うのは **既定ブランチの `WILL`** です。脈の時刻は GitHub が付けた時刻だけを信じます。脈のコメントを編集すると、その脈は数えません。
 
-見張りのワークフロー（[templates/will.yml](templates/will.yml)）は、このリポの最新のソースをビルドして毎時 `will tick` を動かします。版を固定するには、ワークフローの `WILL_REV` に40桁のコミット SHA を書きます。権限は `contents: read` と `issues: read` だけです。
+見張りのワークフロー（[templates/will.yml](templates/will.yml)）は、固定した版の will をビルドして毎時 `will tick` を動かします。権限は `contents: read` と `issues: read` だけです。
+
+**取得元と危険**: ワークフローは https://github.com/kako-jun/will の `WILL_REV` のコミットのソースを取得し（依存は crates.io から、`Cargo.lock` の版）、あなたのリポのランナーでビルドして、上の権限のトークンを渡して実行します。そのコミットのコードを信頼することになります。非公開リポでは中身を読める権限です。`will init` は自分のビルド元の SHA を `WILL_REV` に書きます。分からないときは空のままで、40桁の SHA を書くまでワークフローは失敗します。版を上げるときは、差分を確かめてから SHA を書き換えてください。
 
 ### GitHub に触れずに試す
 
 `--local-store <ディレクトリ>` を付けると、GitHub の代わりに手元のファイルを使います。`<ディレクトリ>/WILL` が既定ブランチの代わりです。
 
+**git の管理外の空のディレクトリで行ってください**（`init` と `sign` は、いまいる場所の `WILL` とワークフローを作って書き換えます）。試しでは鍵の場所を保存しないので、`sign` と `ping` にも `--key` を付けます。
+
 ```console
-$ will init --key <試し用の鍵> --local-store /path/to/store
-$ will sign
+$ mkdir /path/to/trial && cd /path/to/trial
+$ ssh-keygen -t ed25519 -f /path/to/trial-key       # 試し用の鍵
+$ will init --key /path/to/trial-key --local-store /path/to/store
+$ will sign --key /path/to/trial-key
 $ cp WILL /path/to/store/WILL      # push の代わり
-$ will ping --local-store /path/to/store
+$ will ping --key /path/to/trial-key --local-store /path/to/store
 $ will status --local-store /path/to/store
 ```
 
