@@ -51,9 +51,15 @@ $ will status
 $ will execute --dry-run
 ```
 
+`init` は対象のリポに書き込む権限がなければ何も作りません。`init` と `ping` は、書き込む前に行き先のリポを表示します。
+
+`WILL` の改行は LF だけです（CRLF は署名も読み取りもしません）。symlink の `WILL` には署名しません。
+
+脈にはリポの名前が入ります。リポの名前を変えたり移したりしたら、もう一度 `will ping` してください（それまでは「不明」です）。
+
 判定に使うのは **既定ブランチの `WILL`** です。脈の時刻は GitHub が付けた時刻だけを信じます。脈のコメントを編集すると、その脈は数えません。
 
-見張りのワークフロー（[templates/will.yml](templates/will.yml)）は、このリポの最新のソースをビルドして毎時 `will tick` を動かします。権限は `contents: read` と `issues: read` だけです。
+見張りのワークフロー（[templates/will.yml](templates/will.yml)）は、このリポの最新のソースをビルドして毎時 `will tick` を動かします。版を固定するには、ワークフローの `WILL_REV` に40桁のコミット SHA を書きます。権限は `contents: read` と `issues: read` だけです。
 
 ### GitHub に触れずに試す
 
