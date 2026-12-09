@@ -1,0 +1,638 @@
+//! 「迷ったら実行しない」「書くのは脈だけ」を CLI で確かめる。
+//! 手元の保存と偽の `gh`（`fixtures/gh`）を使い、実際の GitHub には触れない。
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Stdio};
+
+use assert_cmd::Command;
+use predicates::str::contains;
+use tempfile::TempDir;
+
+const OLD: &str = "2020-01-01T00:00:00Z";
+const REPO: &str = "github.com/example/notes";
+
+struct Sandbox {
+    dir: TempDir,
+}
+
+fn keygen(path: &Path, kind: &str, comment: &str) {
+    let status = Process::new("ssh-keygen")
+        .args(["-q", "-t", kind, "-N", "", "-C", comment, "-f"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["work", "store", "fake", "empty"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        keygen(&dir.path().join("key"), "ed25519", "someone@somehost");
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn will(&self, args: &[&str]) -> Command {
+        let mut command = Command::cargo_bin("will").unwrap();
+        command
+            .current_dir(self.path("work"))
+            .env("HOME", self.dir.path())
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("GIT_CEILING_DIRECTORIES", self.dir.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GITHUB_REPOSITORY")
+            .env_remove("GITHUB_STEP_SUMMARY")
+            .args(args);
+        command
+    }
+
+    fn local(&self, args: &[&str]) -> Command {
+        let mut command = self.will(&["--repo", "example/notes", "--local-store"]);
+        command.arg(self.path("store")).args(args);
+        command
+    }
+
+    /// 偽の `gh` を PATH の先頭に置いた実行。
+    fn with_fake_gh(&self) -> Command {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap());
+        let mut command = self.will(&[]);
+        command.env("PATH", path).env("FAKE", self.path("fake"));
+        command
+    }
+
+    fn github(&self, args: &[&str]) -> Command {
+        let mut command = self.with_fake_gh();
+        command.args(["--repo", "example/notes"]).args(args);
+        command
+    }
+
+    /// 手元の保存で init と sign を済ませ、「既定ブランチ」に載せる。
+    fn set_up(&self) {
+        self.local(&["init", "--key"])
+            .arg(self.path("key"))
+            .assert()
+            .success();
+        self.will(&["sign"]).assert().success();
+        self.push();
+    }
+
+    fn push(&self) {
+        fs::copy(self.path("work/WILL"), self.path("store/WILL")).unwrap();
+    }
+
+    fn reply(&self, name: &str, content: &str) {
+        fs::write(self.path("fake").join(name), content).unwrap();
+    }
+
+    /// 署名つきの WILL と、関係者の脈の Issue（#1、コメントなし）がある GitHub。
+    fn github_set_up(&self) {
+        self.set_up();
+        fs::copy(self.path("work/WILL"), self.path("fake/WILL")).unwrap();
+        self.reply("repo", r#"{"permissions":{"push":true}}"#);
+        self.reply("user", r#"{"login":"me"}"#);
+        self.reply("issues", &format!("[{}]", issue(1, "OWNER")));
+        self.reply("comments-1", "[]");
+        let posted = format!(r#"{{"created_at":"{OLD}","updated_at":"{OLD}"}}"#);
+        self.reply("posted-comment", &posted);
+        self.reply("posted-issue", &issue(7, "OWNER"));
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.path("fake/calls")).unwrap_or_default()
+    }
+
+    fn writes(&self) -> Vec<String> {
+        self.calls()
+            .lines()
+            .filter(|l| l.contains("--method"))
+            .map(String::from)
+            .collect()
+    }
+
+    /// 本人の鍵で作った脈のコメント（JSON）。時刻は固定の過去。
+    fn pulse_json(&self) -> String {
+        let payload = format!("will-ping/0\n{REPO}\nsha256:00\n{OLD}\nn\n");
+        let mut child = Process::new("ssh-keygen")
+            .args(["-Y", "sign", "-n", "will-ping", "-f"])
+            .arg(self.path("key"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let body = format!("{payload}{}", String::from_utf8(output.stdout).unwrap());
+        let body = body.replace('\n', "\\n");
+        format!(r#"{{"body":"{body}","created_at":"{OLD}","updated_at":"{OLD}"}}"#)
+    }
+
+    /// 手元の保存の「いま」を固定する。
+    fn set_now(&self, now: &str) {
+        let path = self.path("store/issues.json");
+        let store = fs::read_to_string(&path).unwrap();
+        let store = store.replacen('{', &format!("{{\"now\": \"{now}\","), 1);
+        fs::write(path, store).unwrap();
+    }
+}
+
+fn issue(number: u64, association: &str) -> String {
+    format!(
+        r#"{{"number":{number},"title":"will: pulse","author_association":"{association}","user":{{"login":"x"}}}}"#
+    )
+}
+
+/// ディレクトリ以下の全ファイルの中身。
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(snapshot(&path));
+        } else {
+            files.insert(path.clone(), fs::read(path).unwrap());
+        }
+    }
+    files
+}
+
+#[test]
+fn reading_commands_change_no_file() {
+    let s = Sandbox::new();
+    s.set_up();
+    s.local(&["ping"]).assert().success();
+    let before = snapshot(s.dir.path());
+    s.local(&["status"]).assert().success();
+    s.local(&["tick"]).assert().success();
+    s.local(&["execute", "--dry-run"]).assert().success();
+    assert_eq!(snapshot(s.dir.path()), before);
+}
+
+#[test]
+fn reading_commands_write_nothing_to_github_even_without_a_pulse_issue() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    s.reply("issues", "[]");
+    s.github(&["status"]).assert().success();
+    s.github(&["tick"]).assert().success();
+    s.github(&["execute", "--dry-run"]).assert().success();
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+#[test]
+fn execute_without_dry_run_never_contacts_github() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    s.github(&["execute"]).assert().code(1);
+    assert_eq!(s.calls(), "");
+}
+
+#[test]
+fn an_invalid_repo_name_is_refused_before_any_call() {
+    let s = Sandbox::new();
+    for repo in [
+        "example",
+        "example/..",
+        "example/notes/issues",
+        "a/b?x=1",
+        "",
+    ] {
+        s.with_fake_gh()
+            .args(["status", "--repo", repo])
+            .assert()
+            .code(1)
+            .stderr(contains("<owner>/<repo>"));
+    }
+    assert_eq!(s.calls(), "");
+}
+
+#[test]
+fn repo_flag_wins_over_the_environment() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    s.github(&["ping"])
+        .env("GITHUB_REPOSITORY", "other/place")
+        .assert()
+        .code(1); // 偽の応答の時刻が古いので「無効」で終わる
+    assert!(!s.calls().contains("other/place"), "{}", s.calls());
+    assert!(s.calls().contains("repos/example/notes/"));
+}
+
+#[test]
+fn a_failed_comment_fetch_on_one_issue_is_unknown_not_a_partial_judgement() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    s.reply(
+        "issues",
+        &format!("[{},{}]", issue(1, "OWNER"), issue(2, "NONE")),
+    );
+    s.reply("comments-1", &format!("[{}]", s.pulse_json()));
+    // comments-2 が無いので、2つ目の取得は失敗する
+    s.github(&["status"])
+        .assert()
+        .code(4)
+        .stdout(contains("状態: 不明"))
+        .stdout(predicates::str::is_match("警告|脈あり").unwrap().count(0));
+}
+
+#[test]
+fn a_broken_second_page_is_not_a_partial_judgement() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    s.reply("comments-1", &format!("[{}]\n[{{\"body\":", s.pulse_json()));
+    s.github(&["tick"])
+        .assert()
+        .code(4)
+        .stdout(contains("状態: 不明"));
+}
+
+#[test]
+fn a_pulse_on_the_second_page_is_counted() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    s.reply("comments-1", &format!("[][{}]", s.pulse_json()));
+    s.github(&["status"])
+        .assert()
+        .success()
+        .stdout(contains("状態: 警告"));
+}
+
+#[test]
+fn an_unexpected_issue_list_never_leads_to_a_new_issue() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    for response in ["{\"message\":\"rate limit\"}", "<html>", "null", "[{}]"] {
+        s.reply("issues", response);
+        s.github(&["init", "--key"])
+            .arg(s.path("key"))
+            .assert()
+            .code(4);
+    }
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+#[test]
+fn a_repository_response_without_permissions_is_not_writable() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    s.reply("repo", "{}");
+    fs::remove_file(s.path("work/WILL")).unwrap();
+    s.github(&["init", "--key"])
+        .arg(s.path("key"))
+        .assert()
+        .code(1);
+    assert!(s.writes().is_empty());
+    assert!(!s.path("work/WILL").exists());
+}
+
+#[test]
+fn ping_writes_to_the_trusted_issue_not_a_strangers_lower_number() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    s.reply(
+        "issues",
+        &format!("[{},{}]", issue(1, "NONE"), issue(2, "OWNER")),
+    );
+    s.github(&["ping"]).assert().code(1); // 応答の時刻が古い
+    assert_eq!(
+        s.writes(),
+        ["api --method POST repos/example/notes/issues/2/comments --input -"]
+    );
+}
+
+#[test]
+fn ping_posts_nothing_when_only_a_stranger_owns_the_pulse_issue() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    s.reply("issues", &format!("[{}]", issue(1, "NONE")));
+    s.github(&["ping"]).assert().code(1);
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+#[test]
+fn a_pull_request_with_the_pulse_title_is_neither_read_nor_written() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    let pr = issue(1, "OWNER").replacen('{', r#"{"pull_request":{},"#, 1);
+    s.reply("issues", &format!("[{pr}]"));
+    s.reply("comments-1", &format!("[{}]", s.pulse_json()));
+    s.github(&["status"])
+        .assert()
+        .success()
+        .stdout(contains("状態: 不明"));
+    s.github(&["ping"]).assert().code(1);
+    assert!(s.writes().is_empty());
+    assert!(!s.calls().contains("/comments"));
+}
+
+#[test]
+fn a_comment_with_a_null_body_does_not_break_the_judgement() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    s.reply(
+        "comments-1",
+        &format!(r#"[{{"body":null,"created_at":"{OLD}","updated_at":"{OLD}"}}]"#),
+    );
+    s.github(&["status"])
+        .assert()
+        .success()
+        .stdout(contains("状態: 不明"));
+}
+
+#[test]
+fn ping_posts_nothing_for_an_unreadable_or_tampered_will() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    let signed = fs::read_to_string(s.path("fake/WILL")).unwrap();
+    s.reply("WILL", &signed.replace("\"preserve\"", "\"delete\""));
+    s.github(&["ping"]).assert().code(2);
+    s.reply("WILL", &signed.replace("30d", "31d"));
+    s.github(&["ping"]).assert().code(3);
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+#[test]
+fn ping_posts_nothing_with_a_key_other_than_author() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    keygen(&s.path("other"), "ed25519", "other");
+    s.github(&["ping", "--key"])
+        .arg(s.path("other"))
+        .assert()
+        .code(3);
+    assert!(s.writes().is_empty());
+}
+
+#[test]
+fn a_will_that_is_not_utf8_is_uninterpretable() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    fs::write(s.path("fake/WILL"), [0xff, 0xfe, 0x00]).unwrap();
+    s.github(&["ping"]).assert().code(2);
+    assert!(s.writes().is_empty());
+}
+
+#[test]
+fn ping_reports_failure_when_the_server_time_makes_it_invalid() {
+    let s = Sandbox::new();
+    s.github_set_up(); // 投稿の応答の時刻は 2020 年
+    s.github(&["ping"])
+        .assert()
+        .code(1)
+        .stderr(contains("無効"))
+        .stdout(contains("脈を送りました").count(0));
+}
+
+#[test]
+fn a_failed_init_can_be_rerun_without_overwriting_files() {
+    let s = Sandbox::new();
+    s.github_set_up();
+    s.reply("issues", "[]");
+    fs::remove_file(s.path("fake/posted-issue")).unwrap();
+    let init = || {
+        let mut command = s.github(&["init", "--key"]);
+        command.arg(s.path("key"));
+        command.assert()
+    };
+    let before = snapshot(&s.path("work"));
+    init().code(4);
+    s.reply("posted-issue", &issue(7, "OWNER"));
+    init().success();
+    assert_eq!(snapshot(&s.path("work")), before);
+}
+
+#[test]
+fn init_with_a_non_ed25519_key_creates_nothing() {
+    let s = Sandbox::new();
+    keygen(&s.path("rsa"), "rsa", "rsa");
+    s.local(&["init", "--key"])
+        .arg(s.path("rsa"))
+        .assert()
+        .code(1);
+    assert!(snapshot(&s.path("work")).is_empty());
+    assert!(snapshot(&s.path("store")).is_empty());
+}
+
+#[test]
+fn init_does_not_publish_the_key_comment() {
+    let s = Sandbox::new();
+    s.set_up();
+    let will = fs::read_to_string(s.path("work/WILL")).unwrap();
+    assert!(!will.contains("someone") && !will.contains("somehost"));
+}
+
+#[test]
+fn sign_with_a_key_other_than_author_leaves_the_will_unchanged() {
+    let s = Sandbox::new();
+    s.set_up();
+    keygen(&s.path("other"), "ed25519", "other");
+    let before = snapshot(&s.path("work"));
+    s.will(&["sign", "--key"])
+        .arg(s.path("other"))
+        .assert()
+        .code(3);
+    assert_eq!(snapshot(&s.path("work")), before);
+}
+
+#[test]
+fn sign_of_an_unreadable_will_leaves_it_unchanged() {
+    let s = Sandbox::new();
+    s.set_up();
+    let path = s.path("work/WILL");
+    let signed = fs::read_to_string(&path).unwrap();
+    fs::write(&path, signed.replace("\"preserve\"", "\"delete\"")).unwrap();
+    let before = snapshot(&s.path("work"));
+    s.will(&["sign"]).assert().code(2);
+    assert_eq!(snapshot(&s.path("work")), before);
+}
+
+#[test]
+fn sign_does_not_drop_text_written_after_the_old_signature() {
+    let s = Sandbox::new();
+    s.set_up();
+    let path = s.path("work/WILL");
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all("追記\n".as_bytes()).unwrap();
+    let before = fs::read(&path).unwrap();
+    s.will(&["sign"]).assert().code(2);
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn signing_twice_gives_the_same_file() {
+    let s = Sandbox::new();
+    s.set_up();
+    let before = fs::read(s.path("work/WILL")).unwrap();
+    s.will(&["sign"]).assert().success();
+    assert_eq!(fs::read(s.path("work/WILL")).unwrap(), before);
+}
+
+#[test]
+fn sign_without_ssh_keygen_leaves_the_will_unchanged() {
+    let s = Sandbox::new();
+    s.set_up();
+    let before = snapshot(&s.path("work"));
+    s.will(&["sign"])
+        .env("PATH", s.path("empty"))
+        .assert()
+        .code(1);
+    assert_eq!(snapshot(&s.path("work")), before);
+}
+
+#[test]
+fn sign_from_a_subdirectory_signs_the_repository_root_will() {
+    let s = Sandbox::new();
+    let status = Process::new("git")
+        .args(["init", "-q"])
+        .current_dir(s.path("work"))
+        .env("HOME", s.dir.path())
+        .env_remove("GIT_DIR")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    s.local(&["init", "--key"])
+        .arg(s.path("key"))
+        .assert()
+        .success();
+    let sub = s.path("work/sub");
+    fs::create_dir(&sub).unwrap();
+    s.will(&["sign"]).current_dir(&sub).assert().success();
+    assert!(!sub.join("WILL").exists());
+    let will = fs::read_to_string(s.path("work/WILL")).unwrap();
+    assert!(will.contains("BEGIN SSH SIGNATURE"));
+}
+
+#[test]
+fn a_broken_config_does_not_fall_back_to_the_default_key() {
+    let s = Sandbox::new();
+    s.set_up();
+    fs::create_dir(s.path(".ssh")).unwrap();
+    for (from, to) in [
+        ("key", ".ssh/id_ed25519"),
+        ("key.pub", ".ssh/id_ed25519.pub"),
+    ] {
+        fs::copy(s.path(from), s.path(to)).unwrap();
+    }
+    fs::write(s.path("config/will/config.toml"), "key = ").unwrap();
+    s.local(&["ping"]).assert().code(1);
+    let store = fs::read_to_string(s.path("store/issues.json")).unwrap();
+    assert!(!store.contains("will-ping/"));
+}
+
+#[test]
+fn missing_gh_is_unknown() {
+    let s = Sandbox::new();
+    s.will(&["status", "--repo", "example/notes"])
+        .env("PATH", s.path("empty"))
+        .assert()
+        .code(4)
+        .stdout(contains("状態: 不明"));
+}
+
+#[test]
+fn a_broken_local_store_is_unknown() {
+    let s = Sandbox::new();
+    s.set_up();
+    fs::write(s.path("store/issues.json"), "{").unwrap();
+    s.local(&["status"])
+        .assert()
+        .code(4)
+        .stdout(contains("状態: 不明"));
+}
+
+#[test]
+fn long_silence_stays_a_warning_and_never_fires() {
+    let s = Sandbox::new();
+    s.set_up();
+    s.local(&["ping"]).assert().success();
+    s.set_now("2200-01-01T00:00:00Z");
+    let before = snapshot(&s.path("store"));
+    s.local(&["tick"])
+        .assert()
+        .success()
+        .stdout(contains("状態: 警告"))
+        .stdout(contains("発動もしません"));
+    assert_eq!(snapshot(&s.path("store")), before);
+}
+
+#[test]
+fn shortening_the_period_takes_effect_on_the_next_read() {
+    let s = Sandbox::new();
+    s.set_up();
+    s.local(&["ping"]).assert().success();
+    let later = (chrono::Utc::now() + chrono::TimeDelta::days(2)).to_rfc3339();
+    s.set_now(&later);
+    s.local(&["status"])
+        .assert()
+        .stdout(contains("状態: 脈あり"));
+    let path = s.path("work/WILL");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        text.replace("warn_after = \"30d\"", "warn_after = \"1d\""),
+    )
+    .unwrap();
+    s.will(&["sign"]).assert().success();
+    s.push();
+    s.local(&["status"]).assert().stdout(contains("状態: 警告"));
+}
+
+#[test]
+fn tick_records_unknown_in_the_summary_and_keeps_the_exit_code() {
+    let s = Sandbox::new();
+    s.set_up();
+    let signed = fs::read_to_string(s.path("store/WILL")).unwrap();
+    let broken = [
+        (Some(signed.replace("\"preserve\"", "\"delete\"")), 2),
+        (Some(signed.replace("30d", "31d")), 3),
+        (None, 4),
+    ];
+    for (will, code) in broken {
+        match will {
+            Some(text) => fs::write(s.path("store/WILL"), text).unwrap(),
+            None => fs::remove_file(s.path("store/WILL")).unwrap(),
+        }
+        let summary = s.path(&format!("summary-{code}"));
+        s.local(&["tick"])
+            .env("GITHUB_STEP_SUMMARY", &summary)
+            .assert()
+            .code(code);
+        assert!(fs::read_to_string(summary).unwrap().contains("状態: 不明"));
+    }
+}
+
+#[test]
+fn tick_fails_when_the_summary_cannot_be_written() {
+    let s = Sandbox::new();
+    s.set_up();
+    s.local(&["tick"])
+        .env("GITHUB_STEP_SUMMARY", s.path("empty"))
+        .assert()
+        .code(1);
+}
+
+#[test]
+fn workflow_template_has_no_write_permission() {
+    let template = include_str!("../../../templates/will.yml");
+    assert_eq!(template.matches("permissions:").count(), 1);
+    assert!(template.contains("permissions:\n  contents: read\n  issues: read\n\n"));
+    assert!(!template.contains(": write"));
+}

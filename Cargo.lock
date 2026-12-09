@@ -1288,6 +1288,7 @@ dependencies = [
  "serde",
  "sha2",
  "ssh-key",
+ "tempfile",
  "toml",
 ]
 
