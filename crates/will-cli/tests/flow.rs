@@ -46,7 +46,15 @@ fn push(root: &Path) {
     fs::copy(root.join("work/WILL"), root.join("store/WILL")).unwrap();
 }
 
+/// 以前に GitHub で init した利用者の設定（試しの init は鍵を保存しない）。
+fn configure(root: &Path) {
+    fs::create_dir_all(root.join("config/will")).unwrap();
+    let config = format!("key = {:?}\n", root.join("key"));
+    fs::write(root.join("config/will/config.toml"), config).unwrap();
+}
+
 fn set_up(root: &Path) {
+    configure(root);
     let key = root.join("key");
     local(root, &["init", "--key", key.to_str().unwrap()])
         .assert()
@@ -116,7 +124,7 @@ fn refuses_when_in_doubt() {
 
 /// 呼ばれた内容を記録し、決まった応答を返す偽の `gh`。
 const FAKE_GH: &str = r#"#!/bin/sh
-echo "$*" >> "$FAKE/calls"
+printf '%s\n' "$*" >> "$FAKE/calls"
 now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 case "$*" in
   *"--method POST"*"/comments"*)
@@ -124,15 +132,15 @@ case "$*" in
     cat "$FAKE/comment" ;;
   *"--method POST"*)
     cat > /dev/null
-    echo '{"number":1,"title":"will: pulse","author_association":"OWNER"}' > "$FAKE/issue"
+    printf '%s\n' '{"number":1,"title":"will: pulse","author_association":"OWNER"}' > "$FAKE/issue"
     cat "$FAKE/issue" ;;
   *"issues?state=all"*)
-    if [ -f "$FAKE/issue" ]; then echo "[$(cat "$FAKE/issue")]"; else echo '[]'; fi ;;
+    if [ -f "$FAKE/issue" ]; then printf '[%s]\n' "$(cat "$FAKE/issue")"; else printf '%s\n' '[]'; fi ;;
   *"/comments?"*)
-    if [ -f "$FAKE/comment" ]; then echo "[$(cat "$FAKE/comment")]"; else echo '[]'; fi ;;
+    if [ -f "$FAKE/comment" ]; then printf '[%s]\n' "$(cat "$FAKE/comment")"; else printf '%s\n' '[]'; fi ;;
   *"contents/WILL"*) cat "$FAKE/../work/WILL" ;;
-  "api repos/example/notes") echo '{"permissions":{"push":true}}' ;;
-  *) echo "HTTP 404" >&2; exit 1 ;;
+  "api repos/example/notes") printf '%s\n' '{"permissions":{"push":true}}' ;;
+  *) printf '%s\n' "HTTP 404" >&2; exit 1 ;;
 esac
 "#;
 
@@ -312,18 +320,18 @@ fn closed_output_does_not_panic() {
 
 /// 権限と Issue の状態を環境変数で変えられる偽の `gh`。
 const STRANGER_GH: &str = r#"#!/bin/sh
-echo "$*" >> "$FAKE/calls"
+printf '%s\n' "$*" >> "$FAKE/calls"
 case "$*" in
   *"--method POST"*)
     cat > /dev/null
-    echo '{"number":9,"title":"will: pulse","author_association":"NONE","user":{"login":"me"}}' > "$FAKE/issue"
+    printf '%s\n' '{"number":9,"title":"will: pulse","author_association":"NONE","user":{"login":"me"}}' > "$FAKE/issue"
     cat "$FAKE/issue" ;;
   *"issues?state=all"*)
     if [ -n "$EMPTY" ]; then exit 0; fi
-    if [ -f "$FAKE/issue" ]; then echo "[$(cat "$FAKE/issue")]"; else echo '[]'; fi ;;
-  "api user") echo '{"login":"Me"}' ;;
-  "api repos/example/notes") echo "{\"permissions\":{\"push\":$PUSH}}" ;;
-  *) echo "HTTP 404" >&2; exit 1 ;;
+    if [ -f "$FAKE/issue" ]; then printf '[%s]\n' "$(cat "$FAKE/issue")"; else printf '%s\n' '[]'; fi ;;
+  "api user") printf '%s\n' '{"login":"Me"}' ;;
+  "api repos/example/notes") printf '{"permissions":{"push":%s}}\n' "$PUSH" ;;
+  *) printf '%s\n' "HTTP 404" >&2; exit 1 ;;
 esac
 "#;
 
@@ -387,11 +395,22 @@ fn ping_shows_the_destination_before_posting() {
         .stdout(contains("行き先:"));
 }
 
-/// 雛形の版を決める手順を、失敗する `git` と一緒に実際に動かす。
+/// 雛形の版を確かめる手順を実際に動かす。版が無ければ失敗する。
 #[test]
-fn workflow_template_fails_closed_and_can_be_pinned() {
+fn workflow_template_requires_a_pinned_version() {
     let template = include_str!("../../../templates/will.yml");
     assert!(template.contains("timeout-minutes:"));
+    assert!(template.contains("WILL_REV: \"\""));
+    assert!(!template.contains("ls-remote"));
+    // 外部の action はタグではなくコミットで固定する
+    for line in template.lines().filter(|l| l.contains("uses:")) {
+        let rev = line.split_once('@').unwrap().1;
+        let sha = rev.split_whitespace().next().unwrap();
+        assert!(
+            sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{line}"
+        );
+    }
     let script: String = template
         .split_once("        run: |\n")
         .unwrap()
@@ -402,28 +421,53 @@ fn workflow_template_fails_closed_and_can_be_pinned() {
         .collect();
 
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("git"), "#!/bin/sh\nexit 128\n").unwrap();
-    fs::set_permissions(dir.path().join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!(
-        "{}:{}",
-        dir.path().display(),
-        std::env::var("PATH").unwrap()
-    );
     let output = dir.path().join("output");
     let run = |rev: &str| {
         Process::new("bash")
             .args(["--noprofile", "--norc", "-c", &script])
-            .env("PATH", &path)
             .env("WILL_REV", rev)
             .env("GITHUB_OUTPUT", &output)
             .status()
             .unwrap()
             .success()
     };
-    assert!(!run(""), "ls-remote の失敗で止まる");
+    assert!(!run(""));
     assert!(!run("main"));
     assert!(!output.exists());
     let sha = "0123456789012345678901234567890123456789";
-    assert!(run(sha), "固定した版は ls-remote を使わない");
+    assert!(run(sha));
     assert_eq!(fs::read_to_string(&output).unwrap(), format!("sha={sha}\n"));
+}
+
+#[test]
+fn init_writes_the_build_version_into_the_workflow() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    set_up(root);
+    let workflow = fs::read_to_string(root.join("work/.github/workflows/will.yml")).unwrap();
+    let expected = format!("WILL_REV: \"{}\"\n", env!("WILL_BUILD_SHA"));
+    assert!(workflow.contains(&expected), "{workflow}");
+}
+
+#[test]
+fn trial_init_does_not_remember_the_key() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    let key = root.join("key");
+    local(root, &["init", "--key", key.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(contains("--key"));
+    assert!(!root.join("config/will/config.toml").exists());
+}
+
+#[test]
+fn sign_shows_the_target_and_what_happens_to_it() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    set_up(root);
+    will(root, &["sign"])
+        .assert()
+        .success()
+        .stdout(contains("github.com/example/example → 保存"));
 }

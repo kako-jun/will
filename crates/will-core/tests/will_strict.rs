@@ -283,3 +283,41 @@ fn a_valid_signature_does_not_excuse_unreadable_content() {
         "{result:?}"
     );
 }
+
+#[test]
+fn lookalike_fences_next_to_the_real_one_are_rejected() {
+    let key = Key::new();
+    let text = document(&key.public);
+    for fence in [
+        "    ```will",
+        "\t```will",
+        "```will toml",
+        "``` will",
+        "```WILL",
+        "````will",
+        "~~~will",
+        "  ~~~ Will",
+    ] {
+        let both = text.replacen("# WILL\n", &format!("# WILL\n\n{fence}\nx\n"), 1);
+        unreadable_document(&both);
+    }
+}
+
+#[test]
+fn a_lone_lookalike_fence_is_not_the_machine_block() {
+    let key = Key::new();
+    for fence in ["```will toml", "~~~will", "```Will", "  ```will"] {
+        unreadable(&key.public, "```will", fence);
+    }
+}
+
+#[test]
+fn other_code_blocks_in_the_prose_are_allowed() {
+    let key = Key::new();
+    let text = document(&key.public).replacen(
+        "# WILL\n",
+        "# WILL\n\n```toml\nx = 1\n```\n\n~~~\nwill\n~~~\n",
+        1,
+    );
+    assert!(parse_unsigned(&text).is_ok());
+}

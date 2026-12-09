@@ -114,13 +114,16 @@ fn require_lf(text: &str) -> Result<(), WillError> {
 fn machine_block(document: &str) -> Result<String, String> {
     let lines: Vec<&str> = document.lines().collect();
     let opens: Vec<usize> = (0..lines.len())
-        .filter(|&i| lines[i].trim_end() == FENCE_OPEN)
+        .filter(|&i| looks_like_will_fence(lines[i]))
         .collect();
-    let &[open] = opens.as_slice() else {
-        return Err(format!(
-            "機械向けの記述（```will の囲み）は1つだけ必要です（{} 個あります）",
-            opens.len()
-        ));
+    let open = match opens.as_slice() {
+        &[open] if lines[open].trim_end() == FENCE_OPEN => open,
+        _ => {
+            return Err(format!(
+                "機械向けの記述は、行の先頭から ```will とだけ書いた囲み1つだけにします（will の囲みに見える行が {} 個あります）",
+                opens.len()
+            ))
+        }
     };
     let close = (open + 1..lines.len())
         .find(|&i| lines[i].trim_end() == FENCE_CLOSE)
@@ -129,6 +132,21 @@ fn machine_block(document: &str) -> Result<String, String> {
         return Err("機械向けの記述の後には、署名以外を書けません".into());
     }
     Ok(lines[open + 1..close].join("\n"))
+}
+
+/// 人が「will の囲み」と読みうる行。字下げ、``` と ~~~、大文字、後ろの語を含む。
+/// どれが本物か紛らわしい書き方は、全体を拒むために数える。
+fn looks_like_will_fence(line: &str) -> bool {
+    let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let Some(marker) = ['`', '~']
+        .into_iter()
+        .find(|&m| line.starts_with(&String::from_iter([m; 3])))
+    else {
+        return false;
+    };
+    let info = line.trim_start_matches(marker).trim_start();
+    info.get(..4)
+        .is_some_and(|word| word.eq_ignore_ascii_case("will"))
 }
 
 fn convert(raw: Raw) -> Result<Will, String> {

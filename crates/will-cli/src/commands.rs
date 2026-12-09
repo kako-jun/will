@@ -7,13 +7,16 @@ use will_core::eval::{evaluate, State};
 use will_core::plan::Plan;
 use will_core::pulse::{self, Checked};
 use will_core::sig;
-use will_core::will::{self, Will};
+use will_core::will::{self, Action, Will};
 
 use crate::error::CliError;
 use crate::keys;
 use crate::platform::{Platform, WORKFLOW_FILE};
 
 const WORKFLOW: &str = include_str!("../../../templates/will.yml");
+const UNPINNED: &str = "WILL_REV: \"\"";
+/// このバイナリのビルド元。分からなければ空（build.rs）。
+const BUILD_SHA: &str = env!("WILL_BUILD_SHA");
 
 /// 作業中のリポの根。git の外ならいまのディレクトリ。
 fn root() -> PathBuf {
@@ -120,14 +123,22 @@ pub fn init(platform: &dyn Platform, repo: &str, key: Option<PathBuf>) -> Result
         say!("WILL は既にあるので、変えていません。");
     }
     say!("  鍵: {}（ssh-ed25519）", key.display());
-    if create_new(&workflow_path, WORKFLOW)? {
+    let workflow = WORKFLOW.replacen(UNPINNED, &format!("WILL_REV: \"{BUILD_SHA}\""), 1);
+    if create_new(&workflow_path, &workflow)? {
         say!(
             "  見張り: .github/workflows/{WORKFLOW_FILE} を作りました（毎時 will tick を動かします）"
         );
+        if BUILD_SHA.is_empty() {
+            say!("  注意: この will はビルド元の版が分からないため、WILL_REV が空です。40桁のコミット SHA を書くまで、見張りは失敗します");
+        } else {
+            say!("  見張りが使う版: kako-jun/will の {BUILD_SHA}");
+        }
     } else {
         say!("  見張り: .github/workflows/{WORKFLOW_FILE} は既にあるので、変えていません");
     }
-    keys::remember(&key)?;
+    if !platform.is_trial() {
+        keys::remember(&key)?;
+    }
     let issue = platform.ensure_pulse_issue()?;
     say!(
         "  脈の Issue: 「will: pulse」{}（#{}）",
@@ -138,7 +149,11 @@ pub fn init(platform: &dyn Platform, repo: &str, key: Option<PathBuf>) -> Result
         },
         issue.number
     );
-    say!("次: WILL を確かめて `will sign`、git commit / push、そして `will ping`");
+    if platform.is_trial() {
+        say!("試し用なので鍵の場所は保存していません。sign と ping にも --key を付けてください");
+    } else {
+        say!("次: WILL を確かめて `will sign`、git commit / push、そして `will ping`");
+    }
     Ok(())
 }
 
@@ -175,11 +190,13 @@ pub fn sign(key: Option<PathBuf>) -> Result<(), CliError> {
     will::load(&signed)?;
     replace(&path, &signed, metadata.permissions())?;
 
-    say!(
-        "WILL を読みました: 持ち物 {} 件（保存 {}）",
-        parsed.owned.len(),
-        parsed.owned.len()
-    );
+    say!("WILL を読みました: 持ち物 {} 件", parsed.owned.len());
+    for item in &parsed.owned {
+        let action = match item.action {
+            Action::Preserve => "保存（preserve）",
+        };
+        say!("  {}: {} → {action}", item.id, item.target);
+    }
     say!("署名しました（seq {}）。", parsed.seq);
     say!("次: git commit / push。既定ブランチに載った WILL が使われます。");
     say!("注意: この版は WILL の中の秘密らしい文字列を検査しません。公開リポでは目で確かめてください。");

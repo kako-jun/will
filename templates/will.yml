@@ -12,8 +12,9 @@ permissions:
   issues: read
 
 env:
-  # 使う will の版。40桁のコミット SHA を書くと、その版に固定する。
-  # 空なら毎回このリポの最新を使う（最新が壊れると、見張りも失敗する）。
+  # 見張りが使う will の版。https://github.com/kako-jun/will の40桁のコミット SHA。
+  # `will init` が自分のビルド元を書き込む。空のままなら、このワークフローは失敗する。
+  # このコミットのコードがあなたのリポで動くので、変えるときは中身を確かめること。
   WILL_REV: ""
 
 jobs:
@@ -25,17 +26,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sha="$WILL_REV"
-          if [ -z "$sha" ]; then
-            sha="$(git ls-remote https://github.com/kako-jun/will HEAD | cut -f1)"
-          fi
-          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "will の版（40桁のコミット SHA）が決まりません" >&2
+          if [[ ! "$WILL_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "WILL_REV に kako-jun/will の40桁のコミット SHA を書いてください" >&2
             exit 1
           fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "sha=$WILL_REV" >> "$GITHUB_OUTPUT"
       - id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/will
           key: will-${{ runner.os }}-${{ steps.source.outputs.sha }}

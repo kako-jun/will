@@ -72,6 +72,10 @@ impl Platform for LocalStore {
         )
     }
 
+    fn is_trial(&self) -> bool {
+        true
+    }
+
     fn repo_id(&self) -> String {
         format!("github.com/{}", self.repo).to_ascii_lowercase()
     }

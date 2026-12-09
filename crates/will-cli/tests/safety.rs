@@ -80,6 +80,10 @@ impl Sandbox {
 
     /// 手元の保存で init と sign を済ませ、「既定ブランチ」に載せる。
     fn set_up(&self) {
+        // 以前に GitHub で init した利用者の設定（試しの init は鍵を保存しない）
+        fs::create_dir_all(self.path("config/will")).unwrap();
+        let config = format!("key = {:?}\n", self.path("key"));
+        fs::write(self.path("config/will/config.toml"), config).unwrap();
         self.local(&["init", "--key"])
             .arg(self.path("key"))
             .assert()
@@ -514,7 +518,11 @@ fn sign_from_a_subdirectory_signs_the_repository_root_will() {
         .success();
     let sub = s.path("work/sub");
     fs::create_dir(&sub).unwrap();
-    s.will(&["sign"]).current_dir(&sub).assert().success();
+    s.will(&["sign", "--key"])
+        .arg(s.path("key"))
+        .current_dir(&sub)
+        .assert()
+        .success();
     assert!(!sub.join("WILL").exists());
     let will = fs::read_to_string(s.path("work/WILL")).unwrap();
     assert!(will.contains("BEGIN SSH SIGNATURE"));

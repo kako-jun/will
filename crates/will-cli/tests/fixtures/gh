@@ -1,9 +1,9 @@
 #!/bin/sh
 # 試験用の偽の gh。呼び出しを $FAKE/calls に残し、$FAKE のファイルを応答にする。
 # 実際の GitHub には触れない。
-echo "$*" >> "$FAKE/calls"
+printf '%s\n' "$*" >> "$FAKE/calls"
 reply() {
-  if [ -f "$FAKE/$1" ]; then cat "$FAKE/$1"; else echo "HTTP 500" >&2; exit 1; fi
+  if [ -f "$FAKE/$1" ]; then cat "$FAKE/$1"; else printf '%s\n' "HTTP 500" >&2; exit 1; fi
 }
 case "$*" in
   *"--method POST"*"/comments"*) cat > /dev/null; reply posted-comment ;;
@@ -14,5 +14,5 @@ case "$*" in
   *"contents/WILL"*) reply WILL ;;
   "api user") reply user ;;
   "api repos/example/notes") reply repo ;;
-  *) echo "HTTP 404" >&2; exit 1 ;;
+  *) printf '%s\n' "HTTP 404" >&2; exit 1 ;;
 esac
