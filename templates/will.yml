@@ -1,0 +1,29 @@
+# will の見張り（試作）。`will init` が利用者のリポの .github/workflows/ に置く。
+# この版の tick は WILL と脈を読んで、状態をジョブの要約に出すだけで、何も書き込まない。
+name: will
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - id: source
+        run: echo "sha=$(git ls-remote https://github.com/kako-jun/will HEAD | cut -f1)" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/will
+          key: will-${{ runner.os }}-${{ steps.source.outputs.sha }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/kako-jun/will --rev "${{ steps.source.outputs.sha }}" will-cli
+      - run: will tick
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,239 @@
+//! GitHub のアダプタ。認証と HTTP は `gh` に任せる（手元でも Actions の中でも同じ）。
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use will_core::pulse::Comment;
+
+use crate::error::CliError;
+use crate::platform::{Platform, Posted, PulseIssue, Watch, PULSE_TITLE, WORKFLOW_FILE};
+
+const RAW: &str = "Accept: application/vnd.github.raw+json";
+
+pub struct GitHub {
+    repo: String,
+}
+
+#[derive(Deserialize)]
+struct Issue {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    author_association: String,
+    pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct IssueComment {
+    body: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl GitHub {
+    /// `--repo`、`GITHUB_REPOSITORY`、いまのディレクトリのリポ（`gh`）の順で決める。
+    pub fn new(repo: Option<String>) -> Result<Self, CliError> {
+        let repo = match repo.or_else(|| std::env::var("GITHUB_REPOSITORY").ok()) {
+            Some(repo) => repo,
+            None => {
+                let out = gh(
+                    &[
+                        "repo",
+                        "view",
+                        "--json",
+                        "nameWithOwner",
+                        "-q",
+                        ".nameWithOwner",
+                    ],
+                    None,
+                )?;
+                String::from_utf8_lossy(&out).trim().to_string()
+            }
+        };
+        let ok = repo.split_once('/').is_some_and(|(owner, name)| {
+            [owner, name].iter().all(|s| {
+                !s.is_empty()
+                    && *s != "."
+                    && *s != ".."
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            })
+        });
+        if !ok {
+            return Err(CliError::Other(format!(
+                "リポは <owner>/<repo> の形で指定してください: {repo:?}"
+            )));
+        }
+        Ok(Self { repo })
+    }
+
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    fn list<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>, CliError> {
+        let url = format!("repos/{}/{path}", self.repo);
+        let out = gh(&["api", "--paginate", &url], None)?;
+        let mut items = Vec::new();
+        // --paginate はページごとの配列を続けて出すことがある
+        for page in serde_json::Deserializer::from_slice(&out).into_iter::<Vec<T>>() {
+            items.extend(page.map_err(unreadable)?);
+        }
+        Ok(items)
+    }
+
+    fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<T, CliError> {
+        let url = format!("repos/{}/{path}", self.repo);
+        let out = gh(
+            &["api", "--method", "POST", &url, "--input", "-"],
+            Some(body.to_string().as_bytes()),
+        )?;
+        serde_json::from_slice(&out).map_err(unreadable)
+    }
+
+    fn pulse_issues(&self) -> Result<Vec<Issue>, CliError> {
+        let mut issues: Vec<Issue> = self.list("issues?state=all&per_page=100")?;
+        issues.retain(|i| i.pull_request.is_none() && i.title == PULSE_TITLE);
+        issues.sort_by_key(|i| i.number);
+        Ok(issues)
+    }
+
+    /// 脈を書く先。公開リポでは誰でも同じ題の Issue を作れるので、関係者が作ったものだけを使う。
+    fn own_pulse_issue(&self) -> Result<Option<u64>, CliError> {
+        Ok(self
+            .pulse_issues()?
+            .into_iter()
+            .find(|i| {
+                matches!(
+                    i.author_association.as_str(),
+                    "OWNER" | "MEMBER" | "COLLABORATOR"
+                )
+            })
+            .map(|i| i.number))
+    }
+}
+
+impl Platform for GitHub {
+    fn describe(&self) -> String {
+        format!("github.com/{}", self.repo)
+    }
+
+    fn read_will(&self) -> Result<String, CliError> {
+        let url = format!("repos/{}/contents/WILL", self.repo);
+        let out = gh(&["api", "-H", RAW, &url], None)?;
+        String::from_utf8(out).map_err(|_| CliError::Uninterpretable("WILL が UTF-8 でない".into()))
+    }
+
+    fn ensure_pulse_issue(&self) -> Result<PulseIssue, CliError> {
+        if let Some(number) = self.own_pulse_issue()? {
+            return Ok(PulseIssue {
+                number,
+                created: false,
+            });
+        }
+        let issue: Issue = self.post(
+            "issues",
+            serde_json::json!({
+                "title": PULSE_TITLE,
+                "body": "will の脈を受ける Issue です。コメントは `will ping` が書きます。消したり編集したりしないでください。",
+            }),
+        )?;
+        Ok(PulseIssue {
+            number: issue.number,
+            created: true,
+        })
+    }
+
+    fn pulses(&self) -> Result<Vec<Comment>, CliError> {
+        let mut comments = Vec::new();
+        // 署名で選ぶので、同じ題の Issue はすべて読んでよい
+        for issue in self.pulse_issues()? {
+            let page: Vec<IssueComment> =
+                self.list(&format!("issues/{}/comments?per_page=100", issue.number))?;
+            comments.extend(page.into_iter().map(|c| Comment {
+                body: c.body.unwrap_or_default(),
+                created_at: c.created_at,
+                updated_at: c.updated_at,
+            }));
+        }
+        Ok(comments)
+    }
+
+    fn post_pulse(&self, body: &str) -> Result<Posted, CliError> {
+        let issue = self.own_pulse_issue()?.ok_or_else(|| {
+            CliError::Other(format!(
+                "Issue「{PULSE_TITLE}」がありません。先に will init を実行してください"
+            ))
+        })?;
+        let comment: IssueComment = self.post(
+            &format!("issues/{issue}/comments"),
+            serde_json::json!({ "body": body }),
+        )?;
+        Ok(Posted {
+            issue,
+            created_at: comment.created_at,
+        })
+    }
+
+    fn watch(&self) -> Option<Watch> {
+        #[derive(Deserialize)]
+        struct Workflow {
+            state: String,
+        }
+        #[derive(Deserialize)]
+        struct Runs {
+            workflow_runs: Vec<Run>,
+        }
+        #[derive(Deserialize)]
+        struct Run {
+            created_at: DateTime<Utc>,
+        }
+        let url = format!("repos/{}/actions/workflows/{WORKFLOW_FILE}", self.repo);
+        let workflow: Workflow = serde_json::from_slice(&gh(&["api", &url], None).ok()?).ok()?;
+        let runs: Runs =
+            serde_json::from_slice(&gh(&["api", &format!("{url}/runs?per_page=1")], None).ok()?)
+                .ok()?;
+        Some(Watch {
+            state: workflow.state,
+            last_run: runs.workflow_runs.first().map(|r| r.created_at),
+        })
+    }
+}
+
+fn unreadable(e: serde_json::Error) -> CliError {
+    CliError::Unavailable(format!("GitHub の応答を読めません: {e}"))
+}
+
+fn gh(args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, CliError> {
+    let fail = |e: std::io::Error| CliError::Unavailable(format!("gh を実行できません: {e}"));
+    let mut child = Command::new("gh")
+        .args(args)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(fail)?;
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+        stdin.write_all(bytes).map_err(fail)?;
+    }
+    let out = child.wait_with_output().map_err(fail)?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(CliError::Unavailable(format!(
+            "gh が失敗しました: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}

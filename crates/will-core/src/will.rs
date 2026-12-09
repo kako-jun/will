@@ -1,0 +1,204 @@
+//! WILL ファイルの厳格な読み取り。解釈できないものが一つでもあれば全体を拒む。
+
+use chrono::TimeDelta;
+use serde::Deserialize;
+
+use crate::sig;
+
+const FENCE_OPEN: &str = "```will";
+const FENCE_CLOSE: &str = "```";
+const FORMAT: &str = "will/0";
+const MAX_DAYS: i64 = 36_500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WillError {
+    /// 機械向けの記述が解釈できない。
+    Unreadable(String),
+    /// 署名が無い、または検証できない。
+    BadSignature(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Will {
+    pub seq: u64,
+    pub author: String,
+    pub warn_after: TimeDelta,
+    pub grace: TimeDelta,
+    pub owned: Vec<Owned>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Owned {
+    pub id: String,
+    /// `github.com/<owner>/<repo>`
+    pub target: String,
+    pub action: Action,
+}
+
+/// 行き先。この版が解釈できるのは保存だけ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Preserve,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    format: String,
+    seq: u64,
+    author: String,
+    pulse: RawPulse,
+    #[serde(default)]
+    owned: Vec<RawOwned>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPulse {
+    warn_after: String,
+    grace: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOwned {
+    id: String,
+    kind: String,
+    #[serde(rename = "ref")]
+    target: String,
+    action: String,
+}
+
+/// 署名つきの WILL を読む。解釈と署名の両方が通ったものだけを返す。
+pub fn load(text: &str) -> Result<Will, WillError> {
+    let (signed, signature) = sig::split(text).ok_or_else(|| {
+        WillError::BadSignature("署名がありません（または署名の後に文字があります）".into())
+    })?;
+    let will = parse_unsigned(signed)?;
+    if !sig::verify(
+        &will.author,
+        sig::NAMESPACE_FILE,
+        signed.as_bytes(),
+        signature,
+    ) {
+        return Err(WillError::BadSignature(
+            "署名が author の鍵で検証できません".into(),
+        ));
+    }
+    Ok(will)
+}
+
+/// 署名の部分を除いた本文を読む（`sign` が署名の前に使う）。
+pub fn parse_unsigned(document: &str) -> Result<Will, WillError> {
+    let block = machine_block(document).map_err(WillError::Unreadable)?;
+    let raw: Raw = toml::from_str(&block).map_err(|e| {
+        WillError::Unreadable(format!(
+            "機械向けの記述を解釈できません（この版が知らないキーや節を含みます）:\n{e}"
+        ))
+    })?;
+    convert(raw).map_err(WillError::Unreadable)
+}
+
+fn machine_block(document: &str) -> Result<String, String> {
+    let lines: Vec<&str> = document.lines().collect();
+    let opens: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].trim_end() == FENCE_OPEN)
+        .collect();
+    let &[open] = opens.as_slice() else {
+        return Err(format!(
+            "機械向けの記述（```will の囲み）は1つだけ必要です（{} 個あります）",
+            opens.len()
+        ));
+    };
+    let close = (open + 1..lines.len())
+        .find(|&i| lines[i].trim_end() == FENCE_CLOSE)
+        .ok_or("```will の囲みが閉じていません")?;
+    if lines[close + 1..].iter().any(|l| !l.trim().is_empty()) {
+        return Err("機械向けの記述の後には、署名以外を書けません".into());
+    }
+    Ok(lines[open + 1..close].join("\n"))
+}
+
+fn convert(raw: Raw) -> Result<Will, String> {
+    if raw.format != FORMAT {
+        return Err(format!(
+            "format = {:?} は知らない版です（使えるのは {FORMAT}）",
+            raw.format
+        ));
+    }
+    if raw.seq == 0 {
+        return Err("seq は 1 以上です".into());
+    }
+    if sig::parse_ed25519(&raw.author).is_none() {
+        return Err("author は ssh-ed25519 の公開鍵です".into());
+    }
+    let warn_after = days("warn_after", &raw.pulse.warn_after)?;
+    let grace = days("grace", &raw.pulse.grace)?;
+
+    let mut owned: Vec<Owned> = Vec::with_capacity(raw.owned.len());
+    for item in raw.owned {
+        if !is_name(&item.id) {
+            return Err(format!("id = {:?} は英数字と - _ . だけです", item.id));
+        }
+        if owned.iter().any(|o| o.id == item.id) {
+            return Err(format!("id = {:?} が重複しています", item.id));
+        }
+        let id = &item.id;
+        if item.kind != "github-repo" {
+            return Err(format!(
+                "対象 {id:?}: kind = {:?} は知らない種類です（この版で使えるのは github-repo）",
+                item.kind
+            ));
+        }
+        let valid_ref = item
+            .target
+            .strip_prefix("github.com/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(owner, repo)| is_name(owner) && is_name(repo));
+        if !valid_ref {
+            return Err(format!(
+                "対象 {id:?}: ref は github.com/<owner>/<repo> の形です"
+            ));
+        }
+        let action = match item.action.as_str() {
+            "preserve" => Action::Preserve,
+            other => {
+                return Err(format!(
+                    "対象 {id:?}: action = {other:?} は解釈できません（この版で使えるのは preserve だけ）"
+                ))
+            }
+        };
+        owned.push(Owned {
+            id: item.id,
+            target: item.target,
+            action,
+        });
+    }
+
+    Ok(Will {
+        seq: raw.seq,
+        author: raw.author.trim().to_string(),
+        warn_after,
+        grace,
+        owned,
+    })
+}
+
+fn is_name(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// 期間は `30d` のような日数だけを受け付ける。
+fn days(name: &str, value: &str) -> Result<TimeDelta, String> {
+    value
+        .strip_suffix('d')
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<i64>().ok())
+        .filter(|n| (1..=MAX_DAYS).contains(n))
+        .map(TimeDelta::days)
+        .ok_or_else(|| format!("{name} = {value:?} は \"30d\" の形の日数（1d 以上）です"))
+}
