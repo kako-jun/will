@@ -33,16 +33,11 @@ const RELAX_LICENSES: &[&str] = &[
     "Unlicense",
     "CC0-1.0",
 ];
-/// 止血の `ref` に書けない名前。実行役自身の資格は書かせない。
-const EXECUTOR_CREDENTIALS: &[&str] = &[
-    "token",
-    "github-token",
-    "actions-token",
-    "app",
-    "github-app",
-    "executor",
-    "self",
-];
+/// 止血の `ref` に書けない語（実行役自身の資格・秘密そのものを指す語）。
+/// 大文字小文字と `_` を正規化したうえで、含まれていれば拒む。
+const CREDENTIAL_SUBSTRINGS: &[&str] = &["token", "secret", "credential", "password", "passwd"];
+/// `-` `.` `:` で区切った語として一致したら拒む語。
+const CREDENTIAL_WORDS: &[&str] = &["app", "apps", "executor", "self", "pat", "jwt"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WillError {
@@ -873,7 +868,7 @@ fn convert_stanch(raw: Vec<RawStanch>) -> Result<Vec<Stanch>, String> {
                     item.target
                 )
             })?;
-        if EXECUTOR_CREDENTIALS.contains(&target.to_ascii_lowercase().as_str()) {
+        if names_a_credential(&item.target) {
             return Err(format!(
                 "止血: ref = {:?} は実行役自身の資格です。ここには書けません（最後に実行役が自分で手放します）",
                 item.target
@@ -893,6 +888,15 @@ fn convert_stanch(raw: Vec<RawStanch>) -> Result<Vec<Stanch>, String> {
         out.push(entry);
     }
     Ok(out)
+}
+
+/// `ref` 全体（提供元も名前も）が、実行役自身の資格や秘密を指していないか。
+fn names_a_credential(target: &str) -> bool {
+    let normalized = target.to_ascii_lowercase().replace('_', "-");
+    CREDENTIAL_SUBSTRINGS.iter().any(|w| normalized.contains(w))
+        || normalized
+            .split(['-', '.', ':'])
+            .any(|word| CREDENTIAL_WORDS.contains(&word))
 }
 
 fn convert_family(raw: RawFamily) -> Result<Family, String> {

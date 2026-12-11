@@ -631,13 +631,37 @@ fn stanch_ref_cannot_name_the_executors_own_credentials() {
         "github:github-app",
         "github:actions-token",
         "will:executor",
+        // 大文字小文字・区切りの違いで素通りしない
+        "github:GITHUB_TOKEN",
+        "github:actions_token",
+        "github:Actions.Token",
+        "github:GITHUB-APP",
+        "github:github_app",
+        "github:my-secret",
+        "github:client-credentials",
+        "github:deploy-password",
+        "github:tokens",
+        "github:installation-token-2",
+        // 提供元の側も見る
+        "token:deploy-keys",
+        "app:deploy-keys",
+        "executor:x",
+        "secret:x",
     ] {
         assert!(
             rejected(&stanch(&[("revoke-keys", "last", target)])).contains("実行役"),
             "{target}"
         );
     }
-    ok(&stanch(&[("revoke-keys", "last", "github:deploy-keys")]));
+    // 語として含まなければ通す（apple は app ではない）
+    for good in [
+        "github:deploy-keys",
+        "cloudflare:api-keys",
+        "apple:team",
+        "github:happy",
+    ] {
+        ok(&stanch(&[("revoke-keys", "last", good)]));
+    }
 }
 
 #[test]
