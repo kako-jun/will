@@ -4,6 +4,7 @@
 //! ここには外の世界を書き換える処理を置かない。
 
 pub mod eval;
+pub mod facts;
 pub mod plan;
 pub mod pulse;
 pub mod secrets;

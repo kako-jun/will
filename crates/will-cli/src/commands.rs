@@ -11,6 +11,7 @@ use will_core::sig;
 use will_core::will::{self, Action, Will};
 
 use crate::error::CliError;
+use crate::inspect::{Inspector, Runner, SystemRunner};
 use crate::keys;
 use crate::platform::{Platform, Warnings, TRIGGER_MARKER, WARNING_MARKER, WORKFLOW_FILE};
 
@@ -713,6 +714,15 @@ pub fn tick(
 
 /// 予行だけ。実行する処理はこのバイナリに含まれない。
 pub fn dry_run(platform: &dyn Platform, allow_short: bool) -> Result<(), CliError> {
+    dry_run_with(platform, allow_short, &SystemRunner)
+}
+
+/// 外のコマンド（git・gh・gitleaks）を差し替えられる版。試験で使う。
+pub fn dry_run_with(
+    platform: &dyn Platform,
+    allow_short: bool,
+    runner: &dyn Runner,
+) -> Result<(), CliError> {
     let text = platform.read_will()?;
     let parsed = will::load_with(&text, allow_short)?;
     say!(
@@ -720,6 +730,12 @@ pub fn dry_run(platform: &dyn Platform, allow_short: bool) -> Result<(), CliErro
         platform.describe(),
         parsed.seq
     );
-    say_raw!("{}", Plan::from_will(&parsed).describe());
+    // 手元の checkout は、対象が「いま開いているリポジトリ」の時だけ読む
+    let evidence = Inspector {
+        runner,
+        cwd: std::env::current_dir().ok(),
+    }
+    .gather(&parsed);
+    say_raw!("{}", Plan::from_will(&parsed).describe_with(&evidence));
     Ok(())
 }

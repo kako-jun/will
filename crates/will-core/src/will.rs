@@ -152,6 +152,15 @@ impl Burden {
             Self::Vulnerabilities => "vulnerabilities",
         }
     }
+
+    /// 継ぐ人に見せる、人の言葉の名前。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PersonalData => "利用者の個人情報を預かっている",
+            Self::Billing => "課金が続いている",
+            Self::Vulnerabilities => "放置すると危ない脆弱性がある",
+        }
+    }
 }
 
 /// 行き先。

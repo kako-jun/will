@@ -69,7 +69,10 @@ impl Sandbox {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap());
         let mut command = self.will(&[]);
-        command.env("PATH", path).env("FAKE", self.path("fake"));
+        command
+            .env("PATH", path)
+            .env("FAKE", self.path("fake"))
+            .env("GH_FAKE", self.path("fake"));
         command
     }
 
