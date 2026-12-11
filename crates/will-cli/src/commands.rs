@@ -188,7 +188,7 @@ pub fn sign(key: Option<PathBuf>, allow_short: bool) -> Result<(), CliError> {
     }
     let parsed = will::parse_unsigned_with(&body, allow_short)?;
 
-    refuse_secrets(&body)?;
+    refuse_secrets(&body, &parsed)?;
 
     let key = keys::resolve(key)?;
     let public = keys::public_key(&key)?;
@@ -238,7 +238,7 @@ pub fn sign(key: Option<PathBuf>, allow_short: bool) -> Result<(), CliError> {
         say!("  拡張 {name} は、この版が知らないので無視します（critical = false）。欄: {fields}");
     }
     if !parsed.ignored_extensions.is_empty() {
-        say!("注意: 拡張の欄は読まれず、検査もされません。家族や子供の名前などの個人情報を書いていないか、目で確かめてください。");
+        say!("注意: 拡張の本文は読まれません。秘密らしい文字列の検査は、復号した値に対しても行いますが、検査しきれません（分割・言い換え・名前などは見逃します）。家族や子供の名前などの個人情報を書いていないか、目で確かめてください。");
     }
     let today = chrono::Utc::now().date_naive();
     for item in &parsed.owned {
@@ -268,7 +268,7 @@ pub fn sign(key: Option<PathBuf>, allow_short: bool) -> Result<(), CliError> {
 }
 
 /// 署名の前に、秘密らしい文字列を探す。既知の形は署名を断り、乱数らしいだけのものは警告に留める。
-fn refuse_secrets(body: &str) -> Result<(), CliError> {
+fn refuse_secrets(body: &str, parsed: &Will) -> Result<(), CliError> {
     let findings = secrets::scan(body);
     for f in findings.iter().filter(|f| f.severity == Severity::Weak) {
         say!(
@@ -282,6 +282,18 @@ fn refuse_secrets(body: &str) -> Result<(), CliError> {
         .filter(|f| f.severity == Severity::Strong)
         .map(|f| format!("{} 行目: {}", f.line, f.what))
         .collect();
+    // 拡張の本文は読まれないので、復号した値にも検査をかける（それでも検査しきれない）
+    let mut strong = strong;
+    for (name, values) in &parsed.ignored_extension_values {
+        for found in values.iter().flat_map(|v| secrets::scan_value(v)) {
+            let text = format!("拡張 {name} の値: {}", found.what);
+            if found.severity == Severity::Strong {
+                strong.push(text);
+            } else {
+                say!("警告: {text}があります。秘密でなければ、このまま署名できます。");
+            }
+        }
+    }
     if strong.is_empty() {
         return Ok(());
     }

@@ -1,6 +1,6 @@
 //! 秘密らしい文字列の検査。既知の形は強く、乱数らしいだけのものは弱く出す。
 
-use will_core::secrets::{scan, Severity};
+use will_core::secrets::{scan, scan_value, Severity};
 
 fn strong(text: &str) -> usize {
     scan(text)
@@ -198,4 +198,54 @@ fn findings_carry_one_based_line_numbers() {
 fn a_clean_will_has_no_findings() {
     let text = "# WILL\n\nこのリポジトリを残してください。\n\n```will\nformat = \"will/0\"\nseq = 1\n\n[[owned]]\nid = \"repo\"\nref = \"github.com/example/notes\"\n[family]\nsupport_url = \"https://example.org/support\"\n```\n";
     assert!(scan(text).is_empty());
+}
+
+const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab";
+
+#[test]
+fn text_after_the_public_key_inside_the_quotes_is_scanned() {
+    let token = format!("ghp_{}", "a1B2c3D4e5".repeat(3));
+    for (comment, what) in [
+        (token.as_str(), "token"),
+        ("AKIAIOSFODNN7EXAMPLE", "aws"),
+        ("-----BEGIN OPENSSH PRIVATE KEY-----", "key"),
+    ] {
+        let line = format!("author = \"{KEY} {comment}\"");
+        assert_eq!(strong(&line), 1, "{what}");
+    }
+    // 引用符の外のメールは強い（鍵コメントではない）
+    assert_eq!(strong(&format!("author = \"{KEY}\" # a@b.com")), 1);
+    // 鍵コメントのメールは警告に落とす（user@host.example は正当にありうる）
+    let with_email = format!("author = \"{KEY} a@b.com\"");
+    assert_eq!((strong(&with_email), weak(&with_email)), (0, 1));
+    // 素の鍵（コメントなし）は何も出ない
+    assert!(scan(&format!("author = \"{KEY}\"")).is_empty());
+    // 鍵コメントが user@host のように . のない形なら、メールとも数えない
+    assert!(scan(&format!("author = \"{KEY} user@host\"")).is_empty());
+}
+
+#[test]
+fn full_width_and_invisible_characters_do_not_hide_a_token() {
+    let tail = "a1B2c3D4e5".repeat(3);
+    let full_width: String = format!("ghp_{tail}")
+        .chars()
+        .map(|c| char::from_u32(c as u32 - 0x21 + 0xFF01).unwrap())
+        .collect();
+    assert_eq!(strong(&full_width), 1);
+    assert_eq!(strong(&format!("g\u{200b}h\u{200d}p_{tail}")), 1);
+    assert_eq!(strong(&format!("ghp\u{feff}_{tail}")), 1);
+    assert_eq!(strong(&format!("ghp_\u{00ad}{tail}")), 1);
+    // 全角の @ と . のメール
+    assert_eq!(strong("ａ＠ｂ．ｃｏｍ"), 1);
+}
+
+#[test]
+fn decoded_values_are_scanned_with_scan_value() {
+    let tail = "a1B2c3D4e5".repeat(3);
+    assert_eq!(strong(&format!("ghp_{tail}")), 1);
+    let found = scan_value(&format!("ghp_{tail}"));
+    assert!(found
+        .iter()
+        .any(|f| f.severity == Severity::Strong && f.line == 0));
+    assert!(scan_value("普通の文字列").is_empty());
 }

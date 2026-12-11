@@ -282,3 +282,89 @@ fn sign_catches_secrets_hidden_after_author_line_comments_and_fake_signature_lin
         assert_eq!(fs::read_to_string(root.join("work/WILL")).unwrap(), text);
     }
 }
+
+#[test]
+fn sign_scans_decoded_extension_values_and_leaves_the_file_alone() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    let template = init(root);
+    let tail = "a1B2c3D4e5".repeat(3);
+    let full_width: String = format!("ghp_{tail}")
+        .chars()
+        .map(|c| char::from_u32(c as u32 - 0x21 + 0xFF01).unwrap())
+        .collect();
+    for body in [
+        // 複数行文字列の行継続
+        format!("note = \"\"\"ghp_\\\n    {tail}\"\"\"\n"),
+        // 配列での分割
+        format!("parts = [\"ghp_\", \"{tail}\"]\n"),
+        // 全角
+        format!("note = \"{full_width}\"\n"),
+        // ゼロ幅スペースの挿入（TOML の \u エスケープ）
+        format!("note = \"g\\u200bhp_{tail}\"\n"),
+    ] {
+        let text = template.replace(
+            "action = \"preserve\"\n",
+            &format!("action = \"preserve\"\n\n[ext.\"a/b/1\"]\ncritical = false\n{body}"),
+        );
+        fs::write(root.join("work/WILL"), &text).unwrap();
+        will(root, &["sign"])
+            .assert()
+            .code(1)
+            .stderr(contains("拡張 a/b/1 の値"));
+        assert_eq!(fs::read_to_string(root.join("work/WILL")).unwrap(), text);
+    }
+}
+
+#[test]
+fn sign_states_that_extension_bodies_cannot_be_fully_checked() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    let template = init(root);
+    let text = template.replace(
+        "action = \"preserve\"\n",
+        "action = \"preserve\"\n\n[ext.\"a/b/1\"]\ncritical = false\nnote = \"x\"\n",
+    );
+    fs::write(root.join("work/WILL"), text).unwrap();
+    will(root, &["sign"])
+        .assert()
+        .success()
+        .stdout(contains("検査しきれません"));
+}
+
+#[test]
+fn sign_scans_the_key_comment_inside_the_author_quotes() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    let template = init(root);
+    let author_line = template
+        .lines()
+        .find(|l| l.starts_with("author"))
+        .unwrap()
+        .to_string();
+    let close = author_line.rfind('"').unwrap();
+    let tail = "a1B2c3D4e5".repeat(3);
+    for comment in [format!("ghp_{tail}"), "AKIAIOSFODNN7EXAMPLE".to_string()] {
+        let mut edited = author_line.clone();
+        edited.insert_str(close, &format!(" {comment}"));
+        let text = template.replacen(&author_line, &edited, 1);
+        fs::write(root.join("work/WILL"), &text).unwrap();
+        will(root, &["sign"])
+            .assert()
+            .code(1)
+            .stderr(contains("秘密らしい文字列"));
+        assert_eq!(fs::read_to_string(root.join("work/WILL")).unwrap(), text);
+    }
+    // 公開鍵の後ろのメール形は警告だけで、署名できる
+    let mut edited = author_line.clone();
+    edited.insert_str(close, " me@example.com");
+    fs::write(
+        root.join("work/WILL"),
+        template.replacen(&author_line, &edited, 1),
+    )
+    .unwrap();
+    will(root, &["sign"])
+        .assert()
+        .success()
+        .stdout(contains("公開鍵のコメント"));
+}

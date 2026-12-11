@@ -41,11 +41,42 @@ const RELAX_LICENSES: &[&str] = &[
     "Unlicense",
     "CC0-1.0",
 ];
-/// 止血の `ref` に書けない語（実行役自身の資格・秘密そのものを指す語）。
+/// 止血の `ref` に書けない語（実行役自身の資格・秘密そのものを指す語）。見当で拒む検査で、完全ではない。
 /// 大文字小文字と `_` を正規化したうえで、含まれていれば拒む。
-const CREDENTIAL_SUBSTRINGS: &[&str] = &["token", "secret", "credential", "password", "passwd"];
-/// `-` `.` `:` で区切った語として一致したら拒む語。
-const CREDENTIAL_WORDS: &[&str] = &["app", "apps", "executor", "self", "pat", "jwt"];
+const CREDENTIAL_SUBSTRINGS: &[&str] = &[
+    "token",
+    "secret",
+    "credential",
+    "password",
+    "passwd",
+    "apikey",
+    "bearer",
+    "oauth",
+];
+/// `-` で区切った語の並びとして含まれていれば拒む（`.` `:` で分けた各部分ごとに見る）。
+/// `deploy-keys`（複数形）は通す。`deploy-key` は鍵そのものを指しうるので拒む。
+const CREDENTIAL_WORD_RUNS: &[&[&str]] = &[
+    &["ghp"],
+    &["pat"],
+    &["pats"],
+    &["jwt"],
+    &["cred"],
+    &["creds"],
+    &["executor"],
+    &["api", "key"],
+    &["sa", "key"],
+    &["deploy", "key"],
+    &["private", "key"],
+];
+/// 部分全体がちょうどこれの時だけ拒む（`my-app-repo` や `myapp` は正当な名前）。
+const CREDENTIAL_WHOLE: &[&str] = &[
+    "app",
+    "apps",
+    "self",
+    "github-app",
+    "gitlab-app",
+    "installation-app",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WillError {
@@ -77,6 +108,8 @@ pub struct Will {
     pub ignored_extensions: Vec<String>,
     /// 無視した拡張の、`critical` 以外の欄の名前（`will sign` が見せる）。
     pub ignored_extension_fields: ExtFields,
+    /// 無視した拡張の、TOML を復号した欄名と文字列（配列は連結したものも）。秘密の検査に使う。
+    pub ignored_extension_values: ExtFields,
 }
 
 /// 拡張の名前と、`critical` 以外の欄の名前。
@@ -501,7 +534,8 @@ fn convert(raw: Raw, allow_short: bool) -> Result<Will, String> {
         });
     }
     let stanch = convert_stanch(raw.stanch)?;
-    let (ignored_extensions, ignored_extension_fields) = convert_ext(raw.ext)?;
+    let (ignored_extensions, ignored_extension_fields, ignored_extension_values) =
+        convert_ext(raw.ext)?;
 
     Ok(Will {
         seq: raw.seq,
@@ -516,6 +550,7 @@ fn convert(raw: Raw, allow_short: bool) -> Result<Will, String> {
         family,
         ignored_extensions,
         ignored_extension_fields,
+        ignored_extension_values,
     })
 }
 
@@ -735,7 +770,7 @@ fn convert_inherit(item: &RawItem, section: Section, label: &str) -> Result<Inhe
             .ok_or_else(|| {
                 format!("{label}: heirs の {heir:?} は \"github:<GitHub のログイン名>\" の形です")
             })?;
-        if heirs.iter().any(|h| h == name) {
+        if heirs.iter().any(|h| h.eq_ignore_ascii_case(name)) {
             return Err(format!("{label}: heirs に {heir:?} が重複しています"));
         }
         heirs.push(name.to_string());
@@ -924,10 +959,18 @@ fn convert_stanch(raw: Vec<RawStanch>) -> Result<Vec<Stanch>, String> {
 /// `ref` 全体（提供元も名前も）が、実行役自身の資格や秘密を指していないか。
 fn names_a_credential(target: &str) -> bool {
     let normalized = target.to_ascii_lowercase().replace('_', "-");
-    CREDENTIAL_SUBSTRINGS.iter().any(|w| normalized.contains(w))
-        || normalized
-            .split(['-', '.', ':'])
-            .any(|word| CREDENTIAL_WORDS.contains(&word))
+    if CREDENTIAL_SUBSTRINGS.iter().any(|w| normalized.contains(w)) {
+        return true;
+    }
+    normalized.split(['.', ':']).any(|part| {
+        if CREDENTIAL_WHOLE.contains(&part) {
+            return true;
+        }
+        let words: Vec<&str> = part.split('-').collect();
+        CREDENTIAL_WORD_RUNS
+            .iter()
+            .any(|run| words.windows(run.len()).any(|w| w == *run))
+    })
 }
 
 fn convert_family(raw: RawFamily) -> Result<Family, String> {
@@ -951,9 +994,12 @@ fn convert_family(raw: RawFamily) -> Result<Family, String> {
 
 /// 拡張。この版は拡張を1つも実装していないので、知らないものとして扱う。
 /// critical（既定）なら全体を拒み、`critical = false` なら名前を記録して無視する。
-fn convert_ext(raw: BTreeMap<String, toml::Table>) -> Result<(Vec<String>, ExtFields), String> {
+fn convert_ext(
+    raw: BTreeMap<String, toml::Table>,
+) -> Result<(Vec<String>, ExtFields, ExtFields), String> {
     let mut ignored = Vec::new();
     let mut fields_seen = Vec::new();
+    let mut values_seen = Vec::new();
     for (key, body) in raw {
         if !is_ext_key(&key) {
             return Err(format!(
@@ -978,10 +1024,40 @@ fn convert_ext(raw: BTreeMap<String, toml::Table>) -> Result<(Vec<String>, ExtFi
                 "拡張 {key:?} が大きすぎます（欄は {MAX_EXT_FIELDS} 個、全体で {MAX_EXT_BYTES} バイトまで）"
             ));
         }
+        let mut values = Vec::new();
+        collect_strings(&toml::Value::Table(body.clone()), &mut values);
+        values_seen.push((key.clone(), values));
         fields_seen.push((key.clone(), fields));
         ignored.push(key);
     }
-    Ok((ignored, fields_seen))
+    Ok((ignored, fields_seen, values_seen))
+}
+
+/// 値の中の欄名と文字列を、復号した形で集める。配列の文字列は、連結したものも加える
+/// （`["ghp_", "xxxx"]` のような分割を見るため）。
+fn collect_strings(value: &toml::Value, out: &mut Vec<String>) {
+    match value {
+        toml::Value::String(s) => out.push(s.clone()),
+        toml::Value::Array(items) => {
+            let mut joined = String::new();
+            for item in items {
+                collect_strings(item, out);
+                if let toml::Value::String(s) = item {
+                    joined.push_str(s);
+                }
+            }
+            if items.len() > 1 {
+                out.push(joined);
+            }
+        }
+        toml::Value::Table(table) => {
+            for (k, v) in table {
+                out.push(k.clone());
+                collect_strings(v, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `<名前>/<版>`。名前は小文字・数字・`-` を `/` でつないだもの、版は先頭が 0 でない整数。
@@ -1031,7 +1107,7 @@ fn is_login(s: &str) -> bool {
 
 /// GitHub のリポジトリ名: `is_name` で、100文字まで、`.git` で終わらない。
 fn is_repo_name(s: &str) -> bool {
-    is_name(s) && s.len() <= 100 && !s.ends_with(".git")
+    is_name(s) && s.len() <= 100 && !s.to_ascii_lowercase().ends_with(".git")
 }
 
 /// `github.com/<ログイン名>/<リポジトリ名>`

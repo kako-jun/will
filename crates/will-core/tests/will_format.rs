@@ -1256,3 +1256,84 @@ fn relax_dry_run_does_not_assert_legal_effect() {
     assert!(text.contains("法的な効力は未確認"), "{text}");
     assert!(!text.contains("許諾は後から取り消せません"), "{text}");
 }
+
+// ---- 再レビューの指摘 ----
+
+#[test]
+fn decoded_extension_values_are_collected_for_the_secret_check() {
+    let will = ok(&extra(
+        "[ext.\"a/b/1\"]\ncritical = false\nnote = \"\"\"ghp_\\\n    abcdef\"\"\"\nparts = [\"ghp_\", \"xyz\"]\n",
+    ));
+    let (_, values) = &will.ignored_extension_values[0];
+    // 複数行文字列の行継続は、復号すると連続する
+    assert!(values.iter().any(|v| v == "ghp_abcdef"), "{values:?}");
+    // 配列は、各要素と連結の両方
+    assert!(values.iter().any(|v| v == "ghp_xyz"), "{values:?}");
+    assert!(values.iter().any(|v| v == "parts"), "{values:?}");
+}
+
+#[test]
+fn stanch_ref_words_refuse_credentials_by_guess_and_pass_legitimate_names() {
+    for target in [
+        "github:ghp",
+        "github:my-ghp",
+        "github:oauth",
+        "github:oauth-app",
+        "github:bearer",
+        "github:cred",
+        "github:creds",
+        "github:apikey",
+        "github:api-key",
+        "github:API_KEY",
+        "github:sa-key",
+        "github:deploy-key",
+        "github:pat",
+        "github:pats",
+        "github:github-app",
+        "github:app",
+        "app:x",
+        "self:x",
+    ] {
+        assert!(
+            rejected(&stanch(&[("revoke-keys", "last", target)])).contains("実行役"),
+            "{target}"
+        );
+    }
+    for target in [
+        "github:my-app-repo",
+        "github:app_x",
+        "github:myapp",
+        "github:deploy-keys",
+        "github:patch",
+        "github:happy-path",
+        "github:credit-card-stop",
+        "cloudflare:apps-team",
+        "self-hosted:runner",
+    ] {
+        ok(&stanch(&[("revoke-keys", "last", target)]));
+    }
+}
+
+#[test]
+fn heirs_are_compared_case_insensitively() {
+    rejected(&domain_with(
+        "[\"github:heir-a\", \"github:heir-b\"]",
+        "[\"github:Heir-A\", \"github:heir-a\"]",
+    ));
+    ok(&domain_with(
+        "[\"github:heir-a\", \"github:heir-b\"]",
+        "[\"github:heir-a\", \"github:heir-b2\"]",
+    ));
+}
+
+#[test]
+fn repository_names_ending_in_dot_git_are_refused_in_any_case() {
+    let key = Key::new();
+    for name in ["notes.git", "notes.GIT", "notes.Git"] {
+        rejected(&document(&key.public).replacen(
+            "github.com/example/notes",
+            &format!("github.com/example/{name}"),
+            1,
+        ));
+    }
+}

@@ -20,61 +20,117 @@ pub struct Finding {
     pub what: &'static str,
 }
 
-/// 署名の対象の本文を検査する。`author`（公開鍵）と `human_digest` の行、署名の部分は見ない。
+/// 署名の対象の本文を検査する（行ごとに、Unicode を正規化してから見る）。
+/// 除くのは、`author` の公開鍵の `ssh-ed25519 <base64>` の部分と、`human_digest` の指紋の値だけ。
+/// 公開鍵の後ろの鍵コメントや、同じ行のコメントは検査する。
 pub fn scan(document: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (index, raw_line) in document.lines().enumerate() {
-        let line_no = index + 1;
-        // 署名の対象の本文に、本物の署名は含まれない。署名風の行があっても、以降の検査は続ける
-        let stripped = strip_known_value(raw_line);
-        let line = stripped.as_str();
-        let mut push = |severity, what| {
-            findings.push(Finding {
-                severity,
-                line: line_no,
-                what,
-            })
-        };
-        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
-            push(Severity::Strong, "秘密鍵");
-        }
-        for (prefix, min_tail, what) in TOKEN_PREFIXES {
-            if has_token(line, prefix, *min_tail) {
-                push(Severity::Strong, what);
-            }
-        }
-        if has_email(line) {
-            push(Severity::Strong, "メールアドレス");
-        }
-        if has_random_looking(line) {
-            push(Severity::Weak, "長い乱数らしい文字列");
+        let (stripped, key_comment) = strip_known_value(raw_line);
+        scan_line(&normalize(&stripped), index + 1, false, &mut findings);
+        if let Some(comment) = key_comment {
+            scan_line(&normalize(&comment), index + 1, true, &mut findings);
         }
     }
     findings
 }
 
-/// `author = "ssh-ed25519 ..."` と `human_digest = "sha256:..."` の、値の文字列だけを取り除く。
-/// 同じ行のコメントや他の文字列は、そのまま検査に残す。
-fn strip_known_value(line: &str) -> String {
+/// TOML を復号した値（拡張の欄名・文字列・配列を連結したもの）を検査する。`line` は 0。
+/// 生の本文の検査（`scan`）と併用する。複数行文字列の行継続や配列での分割は、復号して初めて見える。
+pub fn scan_value(value: &str) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    scan_line(&normalize(value), 0, false, &mut findings);
+    findings
+}
+
+/// NFKC の代わりの、最小の正規化: 全角の ASCII（U+FF01〜U+FF5E）を半角にし、
+/// 不可視文字（ゼロ幅・soft hyphen・BOM・制御文字）を取り除く。他の互換文字は変換しない。
+fn normalize(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFF01 + 0x21),
+            '\u{3000}' => Some(' '),
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{00AD}'
+            | '\u{FEFF}'
+            | '\u{180E}' => None,
+            c if c.is_control() && c != '\t' => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+fn scan_line(line: &str, line_no: usize, author_comment: bool, findings: &mut Vec<Finding>) {
+    let mut push = |severity, what| {
+        findings.push(Finding {
+            severity,
+            line: line_no,
+            what,
+        })
+    };
+    if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+        push(Severity::Strong, "秘密鍵");
+    }
+    for (prefix, min_tail, what) in TOKEN_PREFIXES {
+        if has_token(line, prefix, *min_tail) {
+            push(Severity::Strong, what);
+        }
+    }
+    if has_email(line) {
+        // 公開鍵の鍵コメント（user@host.example）は正当にありうるので、警告に留める
+        if author_comment {
+            push(Severity::Weak, "メールアドレス（公開鍵のコメント）");
+        } else {
+            push(Severity::Strong, "メールアドレス");
+        }
+    }
+    if has_random_looking(line) {
+        push(Severity::Weak, "長い乱数らしい文字列");
+    }
+}
+
+/// `author = "ssh-ed25519 <base64>"` の鍵の部分と、`human_digest = "sha256:<16進64桁>"` の値を取り除く。
+/// 引用符の中の鍵の後ろ（鍵コメント）と、引用符の外のコメントは残す。
+/// 戻り値の2つ目は、引用符の中の鍵コメント（あれば）。行の残りとは別に検査する。
+fn strip_known_value(line: &str) -> (String, Option<String>) {
     let trimmed = line.trim_start();
-    for (key, shape) in [("author", "ssh-ed25519 "), ("human_digest", "sha256:")] {
+    for key in ["author", "human_digest"] {
         let Some(rest) = trimmed.strip_prefix(key) else {
             continue;
         };
         let Some(rest) = rest.trim_start().strip_prefix('=') else {
             continue;
         };
-        let rest = rest.trim_start();
-        let Some(inner) = rest.strip_prefix('"') else {
+        let Some(inner) = rest.trim_start().strip_prefix('"') else {
             continue;
         };
-        if let Some(end) = inner.find('"') {
-            if inner[..end].starts_with(shape) {
-                return format!("{key} = {}", &inner[end + 1..]);
+        let Some(end) = inner.find('"') else {
+            continue;
+        };
+        let (content, after) = (&inner[..end], &inner[end + 1..]);
+        if key == "author" {
+            if let Some(tail) = content.strip_prefix("ssh-ed25519 ") {
+                let base64 = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || "+/=".contains(*c))
+                    .count();
+                if base64 > 0 {
+                    let comment = tail[base64..].trim();
+                    return (
+                        format!("author = {after}"),
+                        (!comment.is_empty()).then(|| comment.to_string()),
+                    );
+                }
+            }
+        } else if let Some(hex) = content.strip_prefix("sha256:") {
+            if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return (format!("human_digest = {after}"), None);
             }
         }
     }
-    line.to_string()
+    (line.to_string(), None)
 }
 
 /// (接頭辞, 接頭辞の後に続く最小の文字数, 名前)
