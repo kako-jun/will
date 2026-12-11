@@ -23,23 +23,11 @@ pub struct Finding {
 /// 署名の対象の本文を検査する。`author`（公開鍵）と `human_digest` の行、署名の部分は見ない。
 pub fn scan(document: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let mut in_signature = false;
-    for (index, line) in document.lines().enumerate() {
+    for (index, raw_line) in document.lines().enumerate() {
         let line_no = index + 1;
-        let trimmed = line.trim();
-        if trimmed == "-----BEGIN SSH SIGNATURE-----" {
-            in_signature = true;
-        }
-        if in_signature {
-            if trimmed == "-----END SSH SIGNATURE-----" {
-                in_signature = false;
-            }
-            continue;
-        }
-        let key = trimmed.split(['=', ' ']).next().unwrap_or("");
-        if key == "author" || key == "human_digest" {
-            continue;
-        }
+        // 署名の対象の本文に、本物の署名は含まれない。署名風の行があっても、以降の検査は続ける
+        let stripped = strip_known_value(raw_line);
+        let line = stripped.as_str();
         let mut push = |severity, what| {
             findings.push(Finding {
                 severity,
@@ -65,6 +53,30 @@ pub fn scan(document: &str) -> Vec<Finding> {
     findings
 }
 
+/// `author = "ssh-ed25519 ..."` と `human_digest = "sha256:..."` の、値の文字列だけを取り除く。
+/// 同じ行のコメントや他の文字列は、そのまま検査に残す。
+fn strip_known_value(line: &str) -> String {
+    let trimmed = line.trim_start();
+    for (key, shape) in [("author", "ssh-ed25519 "), ("human_digest", "sha256:")] {
+        let Some(rest) = trimmed.strip_prefix(key) else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(inner) = rest.strip_prefix('"') else {
+            continue;
+        };
+        if let Some(end) = inner.find('"') {
+            if inner[..end].starts_with(shape) {
+                return format!("{key} = {}", &inner[end + 1..]);
+            }
+        }
+    }
+    line.to_string()
+}
+
 /// (接頭辞, 接頭辞の後に続く最小の文字数, 名前)
 const TOKEN_PREFIXES: &[(&str, usize, &str)] = &[
     ("ghp_", 20, "GitHub のトークン"),
@@ -82,6 +94,9 @@ const TOKEN_PREFIXES: &[(&str, usize, &str)] = &[
     ("xoxr-", 10, "Slack のトークン"),
     ("xoxs-", 10, "Slack のトークン"),
     ("sk-", 20, "API キー"),
+    ("sk_live_", 16, "Stripe の API キー"),
+    ("rk_live_", 16, "Stripe の API キー"),
+    ("npm_", 30, "npm のトークン"),
     ("AIza", 35, "Google の API キー"),
 ];
 
@@ -117,14 +132,20 @@ fn has_email(line: &str) -> bool {
             .take_while(|&c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
             .collect();
         let domain = domain.trim_end_matches('.');
+        // git@github.com:a/b のような、ssh のクローン URL はメールではない
+        let scp_style = line[at + 1 + domain.len()..].starts_with(':');
         local > 0
+            && !scp_style
             && domain
                 .split_once('.')
                 .is_some_and(|(head, tail)| !head.is_empty() && !tail.is_empty())
     })
 }
 
-/// 32 文字以上で、英大文字・小文字・数字をすべて含む、または16進だけの文字列。
+/// 32 文字以上で、次のどれか。
+/// - 16進だけ
+/// - 大文字・小文字・数字をすべて含む
+/// - 英小文字と数字だけ（`-` `/` などを含まない）で、数字を含む
 fn has_random_looking(line: &str) -> bool {
     line.split(|c: char| !(c.is_ascii_alphanumeric() || "+/=_-".contains(c)))
         .any(|word| {
@@ -135,6 +156,9 @@ fn has_random_looking(line: &str) -> bool {
             let upper = word.bytes().any(|b| b.is_ascii_uppercase());
             let lower = word.bytes().any(|b| b.is_ascii_lowercase());
             let digit = word.bytes().any(|b| b.is_ascii_digit());
-            hex || (upper && lower && digit)
+            let plain = word
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+            hex || (upper && lower && digit) || (plain && digit)
         })
 }

@@ -111,21 +111,79 @@ fn long_random_looking_strings_are_weak_not_strong() {
 }
 
 #[test]
-fn author_digest_and_signature_lines_are_not_scanned() {
-    let author = String::from(
-        "author = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab\"\nx = 1\n"
-    );
-    assert!(scan(&author).is_empty());
+fn only_the_author_key_and_the_digest_values_are_skipped() {
+    let author = "author = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab\"\nx = 1\n";
+    assert!(scan(author).is_empty());
     let digest = format!(
         "human_digest = \"sha256:{}\"\n",
         "0123456789abcdef".repeat(4)
     );
     assert!(scan(&digest).is_empty());
-    let signature = "x = 1\n-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgaB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF\n-----END SSH SIGNATURE-----\n";
-    assert!(scan(signature).is_empty());
-    // 署名の後ろに秘密を足されても見逃さない
-    let after = format!("{signature}ghp_{}\n", "a".repeat(30));
-    assert_eq!(strong(&after), 1);
+}
+
+#[test]
+fn a_comment_or_other_text_on_the_author_line_is_still_scanned() {
+    let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab";
+    let token = format!("ghp_{}", "a".repeat(30));
+    // 同じ行のコメント
+    assert_eq!(strong(&format!("author = \"{key}\" # {token} a@b.com")), 2);
+    // 値が公開鍵の形でなければ、除外しない
+    assert_eq!(strong(&format!("author = \"{token}\"")), 1);
+    assert_eq!(strong(&format!("human_digest = \"{token}\"")), 1);
+    // 人向けの文の「author」で始まる行
+    assert_eq!(strong(&format!("author {token}")), 1);
+    assert_eq!(strong(&format!("human_digest {token}")), 1);
+    // 先頭語が author でも = が無ければ除外しない
+    assert_eq!(strong("author someone@example.com"), 1);
+}
+
+#[test]
+fn a_fake_signature_line_does_not_hide_what_follows() {
+    // sign に渡る本文に本物の署名は無い。人向けの文に署名風の行を入れても、以降を検査する
+    let text = format!(
+        "author ghp_{}\n-----BEGIN SSH SIGNATURE-----\nAKIAIOSFODNN7EXAMPLE\nx@y.com\n-----END SSH SIGNATURE-----\nsk-{}\n",
+        "a".repeat(30),
+        "b".repeat(30)
+    );
+    let found = scan(&text);
+    let lines: Vec<usize> = found.iter().map(|f| f.line).collect();
+    for expected in [1, 3, 4, 6] {
+        assert!(lines.contains(&expected), "{expected}: {found:?}");
+    }
+}
+
+#[test]
+fn scp_style_clone_urls_are_not_email_addresses() {
+    assert_eq!(strong("git clone git@github.com:example/notes.git"), 0);
+    assert_eq!(strong("git@gitlab.com:a/b"), 0);
+    // 普通のメールは今までどおり
+    assert_eq!(strong("連絡先 a@example.com です"), 1);
+}
+
+#[test]
+fn stripe_and_npm_tokens_are_strong() {
+    let tail = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF";
+    assert_eq!(strong(&format!("sk_live_{tail}")), 1);
+    assert_eq!(strong(&format!("rk_live_{tail}")), 1);
+    assert_eq!(strong(&format!("npm_{tail}")), 1);
+    assert_eq!(strong(&format!("npm_{}", "a".repeat(29))), 0);
+    assert_eq!(strong(&format!("npm_{}", "a".repeat(30))), 1);
+    assert_eq!(strong("sk_live_"), 0);
+    assert_eq!(strong("sk_test"), 0);
+    assert_eq!(strong("npm_package_name"), 0);
+}
+
+#[test]
+fn lowercase_and_digit_strings_are_weak() {
+    let lower_digit = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6";
+    assert_eq!(lower_digit.len(), 32);
+    assert_eq!((weak(lower_digit), strong(lower_digit)), (1, 0));
+    assert_eq!(weak(&lower_digit[..31]), 0);
+    // 数字がなければ普通の語
+    assert_eq!(weak(&"abcdefghij".repeat(4)), 0);
+    // ハイフンやスラッシュを含む名前は、この規則では数えない
+    assert_eq!(weak("my-repo-name-with-version-2-final-draft-xx"), 0);
+    assert_eq!(weak("github.com/example/notes-2024-archive-of-things"), 0);
 }
 
 #[test]
