@@ -27,6 +27,8 @@ pub const MAX_EXT_BYTES: usize = 2048;
 const MAX_URL: usize = 200;
 const MAX_REF: usize = 253;
 const DIGEST_PREFIX: &str = "sha256:";
+/// 新しい seq の WILL が効くまでの待ち（`change_cooldown` の既定）。日数。
+pub const DEFAULT_CHANGE_COOLDOWN_DAYS: i64 = 14;
 
 /// 借り物の種類（この版が知っているもの）。
 const RENTED_KINDS: &[&str] = &["domain", "server", "d1-database", "package-name"];
@@ -92,6 +94,9 @@ pub struct Will {
     pub author: String,
     pub warn_after: TimeDelta,
     pub grace: TimeDelta,
+    /// 新しい seq の WILL が効くまでの待ち。**この WILL が有効な間、次の版に課す待ち**
+    /// （新しい版の値ではなく、旧い版の値で決まる）。書かなければ 14 日。
+    pub change_cooldown: TimeDelta,
     /// 分単位の短い期間（テスト用）を含む。
     pub short: bool,
     /// 人向けの文の指紋（書かれていれば、読む時に一致を確かめ済み）。
@@ -275,6 +280,7 @@ struct Raw {
 struct RawPulse {
     warn_after: String,
     grace: String,
+    change_cooldown: Option<String>,
 }
 
 /// `[[owned]]` と `[[rented]]` の共通の形。節ごとの必須・禁止は `build_item` が確かめる。
@@ -411,6 +417,21 @@ pub fn human_digest(human_text: &str) -> String {
     format!("{DIGEST_PREFIX}{hex}")
 }
 
+/// 署名や中身の検証をせずに、機械向けの記述の `format` の文字列だけを読む。
+/// 履歴の中の「読めなかった版」が、知らない版の書式なのかを見分けるために使う。
+pub fn peek_format(text: &str) -> Option<String> {
+    if text.len() > MAX_BYTES || text.contains('\r') {
+        return None;
+    }
+    let (signed, _) = sig::split(text).unwrap_or((text, ""));
+    let (_, block) = split_human_and_machine(signed).ok()?;
+    let table: toml::Table = toml::from_str(&block).ok()?;
+    match table.get("format") {
+        Some(toml::Value::String(f)) => Some(f.clone()),
+        _ => None,
+    }
+}
+
 /// 人向けの文（```will の囲みより前の全部）を返す。囲みが正しく1つでなければ `None`。
 pub fn human_text(document: &str) -> Option<&str> {
     split_human_and_machine(document).ok().map(|(h, _)| h)
@@ -502,6 +523,10 @@ fn convert(raw: Raw, allow_short: bool) -> Result<Will, String> {
     }
     let (warn_after, short_warn) = period("warn_after", &raw.pulse.warn_after, allow_short)?;
     let (grace, short_grace) = period("grace", &raw.pulse.grace, allow_short)?;
+    let (change_cooldown, short_cooldown) = match &raw.pulse.change_cooldown {
+        Some(value) => period("change_cooldown", value, allow_short)?,
+        None => (TimeDelta::days(DEFAULT_CHANGE_COOLDOWN_DAYS), false),
+    };
 
     for (name, count, max) in [
         ("[[owned]]", raw.owned.len(), MAX_ITEMS),
@@ -551,7 +576,8 @@ fn convert(raw: Raw, allow_short: bool) -> Result<Will, String> {
         author: raw.author.trim().to_string(),
         warn_after,
         grace,
-        short: short_warn || short_grace,
+        change_cooldown,
+        short: short_warn || short_grace || short_cooldown,
         human_digest: raw.human_digest,
         owned,
         rented,

@@ -13,6 +13,8 @@ pub enum CliError {
     Signature(String),
     #[error("プラットフォームから読めません（不明）。\n  {0}")]
     Unavailable(String),
+    #[error("WILL の履歴を信用できないため、不明として扱い、何も実行しません。\n  {0}")]
+    History(String),
 }
 
 impl CliError {
@@ -22,6 +24,7 @@ impl CliError {
             Self::Uninterpretable(_) => 2,
             Self::Signature(_) => 3,
             Self::Unavailable(_) => 4,
+            Self::History(_) => 5,
         }
     }
 }

@@ -63,6 +63,8 @@ case "$*" in
     else
       printf '%s\n' "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1
     fi ;;
+  *"commits?path=WILL"*)
+    if [ -f "$FAKE/WILL" ]; then printf '%s\n' '[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2020-01-01T00:00:00Z"}}}]'; else printf '%s\n' '[]'; fi ;;
   *"issues?state=all"*) cat "$FAKE/issues" ;;
   *"issues?state=open"*) jq 'map(select(.state == "open"))' "$FAKE/issues" ;;
   *"/comments?"*)

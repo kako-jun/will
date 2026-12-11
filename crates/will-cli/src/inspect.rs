@@ -42,6 +42,10 @@ const TOP_FILES: usize = 10;
 const GRAPHQL: &str = "query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{target{... on Commit{history{totalCount}}}} issues{totalCount} pullRequests{totalCount}}}";
 /// 作者のメール（`.mailmap` を通さない `%ae`）と、`Co-authored-by` のトレーラー。
 const LOG_FORMAT: &str = "--format=%x01%ae%n%(trailers:key=Co-authored-by,valueonly)";
+/// WILL を変えた commit の一覧（新しい順）。`<完全な commit ID>\x01<commit の時刻>`。
+pub const HISTORY_FORMAT: &str = "--format=%H%x01%ct";
+/// 読む commit の数の上限 + 1（上限を超えたことを見分けるため）。`MAX_VERSIONS + 1` と一致させる。
+pub const HISTORY_MAX_COUNT: &str = "--max-count=201";
 /// 履歴を走査する gitleaks が、リポジトリ内の設定で外のプログラムを動かさないために。
 const LEAKS_LOG_OPTS: &str = "--log-opts=--no-textconv --no-ext-diff";
 
@@ -113,6 +117,11 @@ pub fn split_target(target: &str) -> Option<(&str, &str)> {
 
 /// 呼んでよい引数の配列か。許可した形と**完全に一致**するものだけ。
 /// 可変の部分は、検証した owner・repo・絶対パスだけ。
+/// commit ID（SHA-1 の40桁か、SHA-256 の64桁。小文字の16進だけ）。
+pub fn valid_commit(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn read_only(program: &str, args: &[String]) -> bool {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match program {
@@ -126,6 +135,22 @@ pub fn read_only(program: &str, args: &[String]) -> bool {
             ["log", "--no-show-signature", "--no-textconv", "--no-ext-diff", fmt] => {
                 *fmt == LOG_FORMAT
             }
+            [
+                "log",
+                "--first-parent",
+                "--no-show-signature",
+                "--no-textconv",
+                "--no-ext-diff",
+                max,
+                fmt,
+                "HEAD",
+                "--",
+                "WILL",
+            ] => *max == HISTORY_MAX_COUNT && *fmt == HISTORY_FORMAT,
+            // フィルタ（smudge・textconv）を通さない、blob そのもの
+            ["cat-file", "blob", spec] => spec
+                .strip_suffix(":WILL")
+                .is_some_and(valid_commit),
             _ => false,
         },
         "gh" => match a.as_slice() {
@@ -169,7 +194,7 @@ fn leaks_args_ok(a: &[&str]) -> bool {
         }
 }
 
-fn call(
+pub(crate) fn call(
     runner: &dyn Runner,
     program: &str,
     args: &[&str],
@@ -1457,6 +1482,7 @@ mod tests {
             author: String::new(),
             warn_after: chrono::TimeDelta::days(30),
             grace: chrono::TimeDelta::days(30),
+            change_cooldown: chrono::TimeDelta::days(14),
             short: false,
             human_digest: None,
             owned: actions

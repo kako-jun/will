@@ -135,6 +135,8 @@ case "$*" in
     cat > /dev/null
     printf '%s\n' '{"number":1,"title":"will: pulse","author_association":"OWNER"}' > "$FAKE/issue"
     cat "$FAKE/issue" ;;
+  *"commits?path=WILL"*)
+    if [ -f "$FAKE/../work/WILL" ]; then printf '%s\n' '[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2020-01-01T00:00:00Z"}}}]'; else printf '%s\n' '[]'; fi ;;
   *"issues?state=all"*)
     if [ -f "$FAKE/issue" ]; then printf '[%s]\n' "$(cat "$FAKE/issue")"; else printf '%s\n' '[]'; fi ;;
   *"issues?state=open"*) printf '%s\n' '[]' ;;

@@ -6,12 +6,18 @@ use std::process::{Command, Stdio};
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use will_core::history::{
+    Body, Candidate, Completeness, Notice, RawHistory, MAX_TOTAL_BYTES, MAX_VERSIONS,
+};
 use will_core::pulse::Comment;
+use will_core::will::MAX_BYTES;
 
 use crate::error::CliError;
+use crate::inspect::valid_commit;
 use crate::platform::{
-    Platform, Posted, PulseIssue, Warning, Warnings, Watch, PULSE_TITLE, TRIGGER_MARKER,
-    WARNING_MARKER, WARNING_TITLE, WATCHER_LOGIN, WORKFLOW_FILE,
+    change_marker, parse_change_marker, ChangeNotice, Platform, Posted, PulseIssue, Warning,
+    Warnings, Watch, CHANGE_TITLE_PREFIX, PULSE_TITLE, TRIGGER_MARKER, WARNING_MARKER,
+    WARNING_TITLE, WATCHER_LOGIN, WORKFLOW_FILE,
 };
 
 const RAW: &str = "Accept: application/vnd.github.raw+json";
@@ -25,6 +31,8 @@ struct Issue {
     number: u64,
     title: String,
     #[serde(default)]
+    state: String,
+    #[serde(default)]
     author_association: String,
     pull_request: Option<serde_json::Value>,
     user: Option<User>,
@@ -37,6 +45,22 @@ struct User {
     login: String,
     #[serde(default, rename = "type")]
     kind: String,
+}
+
+#[derive(Deserialize)]
+struct CommitItem {
+    sha: String,
+    commit: CommitInfo,
+}
+
+#[derive(Deserialize)]
+struct CommitInfo {
+    committer: Option<CommitStamp>,
+}
+
+#[derive(Deserialize)]
+struct CommitStamp {
+    date: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize)]
@@ -255,10 +279,145 @@ impl Platform for GitHub {
         }
     }
 
-    fn read_will(&self) -> Result<String, CliError> {
-        let url = format!("repos/{}/contents/WILL", self.repo);
-        let out = gh(&["api", "-H", RAW, &url], None).map_err(|e| self.explain_missing_will(e))?;
-        String::from_utf8(out).map_err(|_| CliError::Uninterpretable("WILL が UTF-8 でない".into()))
+    /// 既定ブランチで WILL を変えた commit を新しい順に読み（上限あり）、各 commit の WILL を取る。
+    /// 取れない版があれば、安全のため全体を「不明」にする（読めた分だけで判断しない）。
+    fn will_history(&self) -> Result<RawHistory, CliError> {
+        let mut commits: Vec<(String, Option<DateTime<Utc>>)> = Vec::new();
+        let mut incomplete = None;
+        // 上限を1件超えて読み、超えたかを見分ける
+        for page in 1..=3 {
+            let url = format!(
+                "repos/{}/commits?path=WILL&per_page=100&page={page}",
+                self.repo
+            );
+            let items: Vec<CommitItem> =
+                serde_json::from_slice(&gh(&["api", &url], None).map_err(|e| self.explain_missing_will(e))?)
+                    .map_err(unreadable)?;
+            let full = items.len() == 100;
+            for item in items {
+                if !valid_commit(&item.sha) {
+                    return Err(CliError::Unavailable(
+                        "GitHub の commit の ID を読めません".into(),
+                    ));
+                }
+                commits.push((item.sha, item.commit.committer.and_then(|c| c.date)));
+            }
+            if !full || commits.len() > MAX_VERSIONS {
+                break;
+            }
+        }
+        if commits.is_empty() {
+            return Err(self.explain_missing_will(CliError::Unavailable("HTTP 404".into())));
+        }
+        if commits.len() > MAX_VERSIONS {
+            commits.truncate(MAX_VERSIONS);
+            incomplete = Some(format!(
+                "WILL を変えた commit が {MAX_VERSIONS} 件を超えています"
+            ));
+        }
+        let mut total = 0usize;
+        let mut candidates = Vec::with_capacity(commits.len());
+        for (sha, time) in commits {
+            if total > MAX_TOTAL_BYTES {
+                incomplete.get_or_insert_with(|| "WILL の履歴の合計が大きすぎます".to_string());
+                break;
+            }
+            let url = format!("repos/{}/contents/WILL?ref={sha}", self.repo);
+            let body = match gh_bounded(&["api", "-H", RAW, &url], MAX_BYTES + 1) {
+                Ok(Some(bytes)) => {
+                    total += bytes.len();
+                    match String::from_utf8(bytes) {
+                        Ok(t) => Body::Text(t),
+                        Err(_) => Body::NotText,
+                    }
+                }
+                Ok(None) => Body::TooLarge,
+                // その commit では WILL が消えている
+                Err(CliError::Unavailable(m)) if m.contains("HTTP 404") => Body::Absent,
+                Err(e) => return Err(e),
+            };
+            candidates.push(Candidate {
+                commit: sha,
+                time,
+                body,
+            });
+        }
+        candidates.reverse();
+        Ok(RawHistory {
+            candidates,
+            completeness: incomplete.map_or(Completeness::Complete, Completeness::Incomplete),
+        })
+    }
+
+    fn change_notices(&self) -> Result<Vec<ChangeNotice>, CliError> {
+        let issues: Vec<Issue> = self.list("issues?state=all&per_page=100")?;
+        let mut notices = Vec::new();
+        for issue in issues {
+            if issue.pull_request.is_some()
+                || !issue.title.starts_with(CHANGE_TITLE_PREFIX)
+                || !is_watcher(issue.user.as_ref())
+            {
+                continue;
+            }
+            let (Some((seq, digest)), Some(opened_at)) = (
+                issue.body.as_deref().and_then(parse_change_marker),
+                issue.created_at,
+            ) else {
+                continue;
+            };
+            notices.push(ChangeNotice {
+                number: issue.number,
+                notice: Notice {
+                    seq,
+                    digest,
+                    opened_at,
+                },
+                open: issue.state == "open",
+            });
+        }
+        Ok(notices)
+    }
+
+    fn open_change_notice(
+        &self,
+        seq: u64,
+        digest: &str,
+        body: &str,
+    ) -> Result<ChangeNotice, CliError> {
+        let issue: Issue = self.post(
+            "issues",
+            serde_json::json!({
+                "title": format!("{CHANGE_TITLE_PREFIX} seq {seq}"),
+                "body": format!("{}\n{body}", change_marker(seq, digest)),
+            }),
+        )?;
+        if !is_watcher(issue.user.as_ref()) {
+            return Err(CliError::Other(format!(
+                "変更の通知の Issue #{} を開きましたが、作成者が {WATCHER_LOGIN} ではないため待ちの起点にできません。ワークフローの GH_TOKEN は github.token のままにし、この Issue は閉じてください",
+                issue.number
+            )));
+        }
+        let opened_at = issue.created_at.ok_or_else(|| {
+            CliError::Unavailable(format!("Issue #{} の作成時刻がありません", issue.number))
+        })?;
+        Ok(ChangeNotice {
+            number: issue.number,
+            notice: Notice {
+                seq,
+                digest: digest.to_string(),
+                opened_at,
+            },
+            open: true,
+        })
+    }
+
+    fn close_change_notice(&self, number: u64) -> Result<(), CliError> {
+        let _: Issue = self.send(
+            "PATCH",
+            &format!("issues/{number}"),
+            serde_json::json!({ "state": "closed" }),
+        )?;
+        Ok(())
     }
 
     fn ensure_pulse_issue(&self) -> Result<PulseIssue, CliError> {
@@ -459,6 +618,50 @@ fn gh(args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, CliError> {
         Err(CliError::Unavailable(format!(
             "gh が失敗しました: {}",
             String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
+/// 出力が `max` バイトを超えたら、読むのをやめて `Ok(None)`（大きすぎる）にする。
+/// 履歴の中の巨大な WILL で、記憶を使い切らないため。
+fn gh_bounded(args: &[&str], max: usize) -> Result<Option<Vec<u8>>, CliError> {
+    use std::io::Read;
+    let fail = |e: std::io::Error| CliError::Unavailable(format!("gh を実行できません: {e}"));
+    let mut child = Command::new("gh")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(fail)?;
+    let mut stdout = child.stdout.take().expect("piped");
+    // 標準エラーを読まずに止めると、gh が書き込みで止まるので、別のスレッドで読む
+    let stderr = child.stderr.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut err = Vec::new();
+        let _ = stderr.take(64 * 1024).read_to_end(&mut err);
+        err
+    });
+    let mut data = Vec::new();
+    let read = (&mut stdout).take(max as u64 + 1).read_to_end(&mut data);
+    if data.len() > max {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader.join();
+        return Ok(None);
+    }
+    read.map_err(fail)?;
+    let status = child.wait().map_err(fail)?;
+    let err = reader.join().unwrap_or_default();
+    if status.success() {
+        if data.iter().all(u8::is_ascii_whitespace) {
+            return Err(CliError::Unavailable("gh の出力が空です".into()));
+        }
+        Ok(Some(data))
+    } else {
+        Err(CliError::Unavailable(format!(
+            "gh が失敗しました: {}",
+            String::from_utf8_lossy(&err).trim()
         )))
     }
 }

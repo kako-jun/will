@@ -9,6 +9,8 @@ reply() {
 case "$*" in
   *"--method POST"*"/comments"*) cat > /dev/null; reply posted-comment ;;
   *"--method POST"*) cat > /dev/null; reply posted-issue ;;
+  *"commits?path=WILL"*)
+    if [ -f "$FAKE/WILL" ]; then printf '%s\n' '[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2020-01-01T00:00:00Z"}}}]'; else printf '%s\n' '[]'; fi ;;
   *"issues?state=all"*) reply issues ;;
   *"issues?state=open"*) reply open-issues ;;
   *"/issues/1/comments?"*) reply comments-1 ;;
