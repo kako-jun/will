@@ -4,8 +4,9 @@ use std::process::Command;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use will_core::eval::{evaluate, is_current_warning, State, Warned};
+use will_core::history::{self, Blocked, Pending, Resolved};
 use will_core::plan::Plan;
-use will_core::pulse::{self, Checked};
+use will_core::pulse::{self, Checked, Comment};
 use will_core::secrets::{self, Severity};
 use will_core::sig;
 use will_core::will::{self, Action, Will};
@@ -13,7 +14,9 @@ use will_core::will::{self, Action, Will};
 use crate::error::CliError;
 use crate::inspect::{Inspector, Runner, SystemRunner};
 use crate::keys;
-use crate::platform::{Platform, Warnings, TRIGGER_MARKER, WARNING_MARKER, WORKFLOW_FILE};
+use crate::platform::{
+    ChangeNotice, Platform, Warnings, TRIGGER_MARKER, WARNING_MARKER, WORKFLOW_FILE,
+};
 
 const WORKFLOW: &str = include_str!("../../../templates/will.yml");
 const UNPINNED: &str = "WILL_REV: \"\"";
@@ -254,6 +257,10 @@ pub fn sign(key: Option<PathBuf>, allow_short: bool) -> Result<(), CliError> {
         }
     }
     say!("署名しました（seq {}）。", parsed.seq);
+    say!(
+        "注意: すでに有効な WILL がある場合、この seq は push しても、見張りが通知してから、いま有効な版の change_cooldown（書かなければ{}日）が過ぎるまで効きません。待ちの長さは、この版でなく旧い版の値で決まります。署名者（author）を変える時は、旧い鍵での ping も要ります。",
+        will::DEFAULT_CHANGE_COOLDOWN_DAYS
+    );
     if parsed.short {
         say!("注意: {SHORT_NOTICE}。ping・status・tick にも --allow-short が要ります。本番には使わないでください。");
     }
@@ -328,8 +335,10 @@ pub fn ping(
     key: Option<PathBuf>,
     allow_short: bool,
 ) -> Result<(), CliError> {
-    let text = platform.read_will()?;
-    let parsed = will::load_with(&text, allow_short)?;
+    // 脈は、いま有効な WILL の author の鍵で署名する（保留中の新しい版の鍵ではない）
+    let current = current(platform, allow_short, platform.now())?;
+    let text = current.resolved.effective.text.clone();
+    let parsed = current.resolved.effective.will.clone();
     let key = keys::resolve(key)?;
 
     let mut nonce = [0u8; 16];
@@ -367,11 +376,72 @@ pub fn ping(
         posted.issue,
         time(posted.created_at)
     );
+    if let Some(pending) = &current.resolved.pending {
+        say!(
+            "保留中の WILL の新しい版（seq {}）があります。`will status` で、いつ効くかを確かめてください。心当たりが無ければ、旧い内容のまま seq を上げて署名し直し、push してください",
+            pending.version.will.seq
+        );
+    }
     Ok(())
+}
+
+/// 作成の後に編集された通知がこれを超えたら、通知の開き直しを続けず、不明にする（連投を避ける）。
+const MAX_EDITED_NOTICES: usize = 3;
+
+/// 履歴・通知・脈から決めた、いまの WILL。
+struct Current {
+    resolved: Resolved,
+    notices: Vec<ChangeNotice>,
+    comments: Vec<Comment>,
+}
+
+fn blocked(reason: Blocked) -> CliError {
+    match reason {
+        Blocked::Tip(will::WillError::Unreadable(m)) => CliError::Uninterpretable(m),
+        Blocked::Tip(will::WillError::BadSignature(m)) => CliError::Signature(m),
+        Blocked::TipAbsent => CliError::Unavailable(Blocked::TipAbsent.describe()),
+        other => CliError::History(other.describe()),
+    }
+}
+
+fn current(
+    platform: &dyn Platform,
+    allow_short: bool,
+    now: DateTime<Utc>,
+) -> Result<Current, CliError> {
+    let history = platform.will_history()?;
+    let notices = platform.change_notices()?;
+    let comments = platform.pulses()?;
+    let repo = platform.repo_id();
+    // 作成の後に編集された通知は、待ちの起点にも書き換えの検出にも数えない
+    let (notices, edited): (Vec<_>, Vec<_>) = notices.into_iter().partition(|n| !n.edited);
+    if edited.len() > MAX_EDITED_NOTICES {
+        return Err(CliError::History(format!(
+            "編集された変更の通知の Issue が {} 件あります（{MAX_EDITED_NOTICES} 件まで）。通知を書き換えて待ちの起点をずらそうとしている疑いがあるため、これ以上は通知を開かず、不明として扱い、何も実行しません。リポジトリの書き込み権限と、Issue の編集履歴を確かめてください",
+            edited.len()
+        )));
+    }
+    let known: Vec<_> = notices.iter().map(|n| n.notice.clone()).collect();
+    let mut resolved = history::resolve(&history, &known, now, allow_short, &|w| {
+        pulse::check(&comments, &w.author, &repo).accepted
+    })
+    .map_err(blocked)?;
+    resolved.anomalies.extend(
+        edited
+            .iter()
+            .map(|n| history::Anomaly::NoticeEdited { number: n.number }),
+    );
+    Ok(Current {
+        resolved,
+        notices,
+        comments,
+    })
 }
 
 struct Judged {
     will: Will,
+    resolved: Resolved,
+    notices: Vec<ChangeNotice>,
     checked: Checked,
     warnings: Warnings,
     state: State,
@@ -384,11 +454,16 @@ fn judge(
     allow_short: bool,
     as_of: Option<DateTime<Utc>>,
 ) -> Result<Judged, CliError> {
-    let text = platform.read_will()?;
-    let parsed = will::load_with(&text, allow_short)?;
-    let checked = pulse::check(&platform.pulses()?, &parsed.author, &platform.repo_id());
-    let warnings = platform.warnings()?;
     let now = as_of.unwrap_or_else(|| platform.now());
+    let Current {
+        resolved,
+        notices,
+        comments,
+    } = current(platform, allow_short, now)?;
+    let parsed = resolved.effective.will.clone();
+    let text = resolved.tip_text.clone();
+    let checked = pulse::check(&comments, &parsed.author, &platform.repo_id());
+    let warnings = platform.warnings()?;
     let opened: Vec<DateTime<Utc>> = warnings.open.iter().map(|w| w.opened_at).collect();
     let state = evaluate(
         parsed.warn_after,
@@ -399,6 +474,8 @@ fn judge(
     );
     Ok(Judged {
         will: parsed,
+        resolved,
+        notices,
         checked,
         warnings,
         state,
@@ -513,6 +590,7 @@ fn report(judged: &Judged, as_of: bool) -> String {
         lines.push(format!("  注意: {SHORT_NOTICE}"));
     }
     lines.push(format!("  WILL: seq {}、署名 有効", will.seq));
+    lines.extend(change_lines(&judged.resolved, *now));
     let r = checked.rejected;
     if r.total() > 0 {
         lines.push(format!(
@@ -527,6 +605,36 @@ fn report(judged: &Judged, as_of: bool) -> String {
         ));
     }
     lines.join("\n") + "\n"
+}
+
+/// 保留中の新しい版と、履歴の警告の表示。
+fn change_lines(resolved: &Resolved, now: DateTime<Utc>) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(pending) = &resolved.pending {
+        for line in pending.describe(now) {
+            lines.push(format!("  {line}"));
+        }
+        lines.extend(diff_lines(pending).into_iter().map(|l| format!("  {l}")));
+    }
+    for anomaly in &resolved.anomalies {
+        lines.push(format!("  注意: {}", anomaly.describe()));
+    }
+    lines
+}
+
+fn diff_lines(pending: &Pending) -> Vec<String> {
+    let mut lines = Vec::new();
+    let changes = pending.diff.lines();
+    if changes.is_empty() {
+        lines.push("差分: 機械向けの記述に、行き先・継ぐ人・期間・止血の変更はありません".into());
+    } else {
+        lines.push("差分（旧い版 → 新しい版）:".into());
+        lines.extend(changes.into_iter().map(|l| format!("  - {l}")));
+    }
+    if pending.human_changed {
+        lines.push("人向けの文も変わっています（人向けの文は実行に使われません）".into());
+    }
+    lines
 }
 
 pub fn status(
@@ -550,7 +658,7 @@ pub fn status(
     }
     let local = root().join("WILL");
     if std::fs::read_to_string(local).is_ok_and(|t| t != judged.text) {
-        say!("  注意: 手元の WILL は既定ブランチの WILL と違います（判定は既定ブランチの方）");
+        say!("  注意: 手元の WILL は既定ブランチの WILL と違います（判定は既定ブランチの履歴から決めた、有効な版）");
     }
     Ok(())
 }
@@ -666,6 +774,116 @@ fn act(platform: &dyn Platform, judged: &Judged, lines: &mut String) -> Result<(
     Ok(())
 }
 
+/// 通知の Issue の本文。差分は字下げのコードにして、中の文字が Markdown や @ の呼び出しとして働かないようにする。
+fn change_body(platform: &dyn Platform, judged: &Judged, pending: &Pending) -> String {
+    let now = judged.now;
+    let mut detail: Vec<String> = pending.describe(now);
+    detail.extend(diff_lines(pending));
+    for anomaly in &judged.resolved.anomalies {
+        detail.push(format!("注意: {}", anomaly.describe()));
+    }
+    let code: String = crate::output::sanitize(&detail.join("\n"))
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect();
+    format!(
+        "@{owner}\n\nwill の見張り（試作）からの通知です。`WILL` の新しい版（seq {seq}）が見つかりました。\n\n\
+         - 新しい版は、この Issue を開いた時刻（サーバーの記録）から、**旧い版の** `change_cooldown`（{cooldown}）が過ぎるまで効きません。その間は旧い版で判定します\n\
+         - 心当たりが無ければ、リポジトリへの push 権限と署名の鍵を確かめ、旧い内容のまま seq を上げて署名し直して push してください\n\
+         - この Issue を閉じても、待ちは短くなりません\n\
+         - 取り消しは、この版が有効になる前にだけ効きます。有効になった後は、旧い鍵の取り消しは通りません\n\n\
+         予行だけです。何も消さず、誰にも渡さず、何も公開しません。\n\n{code}",
+        owner = platform.owner(),
+        seq = pending.version.will.seq,
+        cooldown = period(pending.cooldown),
+    )
+}
+
+/// WILL の変更の通知を、そろえる。何度呼んでも、同じ版に2つ目は開かない。
+/// 書くのは、通知の Issue を開く・閉じるだけ。
+fn act_changes(
+    platform: &dyn Platform,
+    judged: &Judged,
+    lines: &mut String,
+) -> Result<(), CliError> {
+    let resolved = &judged.resolved;
+    let noticed = |seq: u64, digest: &str| {
+        judged
+            .notices
+            .iter()
+            .any(|n| n.notice.seq == seq && n.notice.digest == digest)
+    };
+    let opening = resolved
+        .pending
+        .as_ref()
+        .filter(|p| !noticed(p.version.will.seq, &p.version.digest));
+    // 取り消しとして有効になった版にも、時刻の根拠として通知を1件残す（取り消しの時刻を固定する）
+    let recording = resolved
+        .unrecorded
+        .as_ref()
+        .filter(|v| !noticed(v.will.seq, &v.digest));
+    let keep: Vec<(u64, &str)> = resolved
+        .pending
+        .iter()
+        .map(|p| (p.version.will.seq, p.version.digest.as_str()))
+        .chain(
+            resolved
+                .unrecorded
+                .iter()
+                .map(|v| (v.will.seq, v.digest.as_str())),
+        )
+        .collect();
+    let stale: Vec<u64> = judged
+        .notices
+        .iter()
+        .filter(|n| n.open && !keep.contains(&(n.notice.seq, n.notice.digest.as_str())))
+        .map(|n| n.number)
+        .collect();
+    if opening.is_none() && recording.is_none() && stale.is_empty() {
+        return Ok(());
+    }
+    if let Err(reason) = platform.may_record() {
+        lines.push_str(&format!("  {reason}\n"));
+        return Ok(());
+    }
+    platform.ensure_watcher()?;
+    for number in stale {
+        platform.close_change_notice(number)?;
+        lines.push_str(&format!("  変更の通知の Issue #{number} を閉じました\n"));
+    }
+    if let Some(pending) = opening {
+        let body = change_body(platform, judged, pending);
+        let notice = platform.open_change_notice(
+            pending.version.will.seq,
+            &pending.version.digest,
+            &body,
+        )?;
+        lines.push_str(&format!(
+            "  WILL の新しい版（seq {}）の通知を Issue #{} に開きました。待ちは {} から {} です\n",
+            pending.version.will.seq,
+            notice.number,
+            time(notice.notice.opened_at),
+            period(pending.cooldown)
+        ));
+    }
+    if let Some(version) = recording {
+        let body = format!(
+            "@{owner}\n\nwill の見張り（試作）からの通知です。`WILL` の seq {seq} は、いま有効な版と実質の中身が同じ、同じ鍵で署名された版（取り消し）です。\n\n\
+             - これより前の保留の版は、この Issue を開いた時刻までに効いていなければ、置き換えられて効きません（取り消しの時刻の記録です）\n\
+             - この Issue を閉じても、記録は残ります\n\n\
+             予行だけです。何も消さず、誰にも渡さず、何も公開しません。\n",
+            owner = platform.owner(),
+            seq = version.will.seq,
+        );
+        let notice = platform.open_change_notice(version.will.seq, &version.digest, &body)?;
+        lines.push_str(&format!(
+            "  WILL の取り消し（seq {}）を Issue #{} に記録しました\n",
+            version.will.seq, notice.number
+        ));
+    }
+    Ok(())
+}
+
 fn summarize(text: &str) -> Result<(), CliError> {
     let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY").map(PathBuf::from) else {
         return Ok(());
@@ -702,7 +920,12 @@ pub fn tick(
     let mut text = report(&judged, as_of.is_some());
     let acted = match as_of {
         Some(_) => Ok(()),
-        None => act(platform, &judged, &mut text),
+        None => {
+            // 片方が失敗しても、もう片方は書く（通知が警告を止めない）
+            let warned = act(platform, &judged, &mut text);
+            let changed = act_changes(platform, &judged, &mut text);
+            warned.and(changed)
+        }
     };
     if let Err(e) = &acted {
         text.push_str(&format!("  書き込みを中断しました: {e}\n"));
@@ -723,13 +946,19 @@ pub fn dry_run_with(
     allow_short: bool,
     runner: &dyn Runner,
 ) -> Result<(), CliError> {
-    let text = platform.read_will()?;
-    let parsed = will::load_with(&text, allow_short)?;
+    let now = platform.now();
+    let resolved = current(platform, allow_short, now)?.resolved;
+    let parsed = resolved.effective.will.clone();
     say!(
         "対象の WILL: {} の seq {}\n",
         platform.describe(),
         parsed.seq
     );
+    let notes = change_lines(&resolved, now);
+    if !notes.is_empty() {
+        say!("WILL の履歴について:");
+        say_raw!("{}\n", notes.join("\n"));
+    }
     // 手元の checkout は、対象が「いま開いているリポジトリ」の時だけ読む
     let evidence = Inspector {
         runner,

@@ -320,6 +320,7 @@ fn ping_writes_to_the_trusted_issue_not_a_strangers_lower_number() {
         "issues",
         &format!("[{},{}]", issue(1, "NONE"), issue(2, "OWNER")),
     );
+    s.reply("comments-2", "[]");
     s.github(&["ping"]).assert().code(1); // 応答の時刻が古い
     assert_eq!(
         s.writes(),

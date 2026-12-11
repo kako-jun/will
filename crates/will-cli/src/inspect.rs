@@ -42,6 +42,10 @@ const TOP_FILES: usize = 10;
 const GRAPHQL: &str = "query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{target{... on Commit{history{totalCount}}}} issues{totalCount} pullRequests{totalCount}}}";
 /// 作者のメール（`.mailmap` を通さない `%ae`）と、`Co-authored-by` のトレーラー。
 const LOG_FORMAT: &str = "--format=%x01%ae%n%(trailers:key=Co-authored-by,valueonly)";
+/// WILL を変えた commit の一覧（新しい順）。`<完全な commit ID>\x01<commit の時刻>`。
+pub const HISTORY_FORMAT: &str = "--format=%H%x01%ct";
+/// 読む commit の数の上限 + 1（上限を超えたことを見分けるため）。`MAX_VERSIONS + 1` と一致させる。
+pub const HISTORY_MAX_COUNT: &str = "--max-count=201";
 /// 履歴を走査する gitleaks が、リポジトリ内の設定で外のプログラムを動かさないために。
 const LEAKS_LOG_OPTS: &str = "--log-opts=--no-textconv --no-ext-diff";
 
@@ -113,6 +117,13 @@ pub fn split_target(target: &str) -> Option<(&str, &str)> {
 
 /// 呼んでよい引数の配列か。許可した形と**完全に一致**するものだけ。
 /// 可変の部分は、検証した owner・repo・絶対パスだけ。
+/// commit ID（SHA-1 の40桁か、SHA-256 の64桁。小文字の16進だけ）。
+pub fn valid_commit(s: &str) -> bool {
+    matches!(s.len(), 40 | 64)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn read_only(program: &str, args: &[String]) -> bool {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match program {
@@ -126,6 +137,11 @@ pub fn read_only(program: &str, args: &[String]) -> bool {
             ["log", "--no-show-signature", "--no-textconv", "--no-ext-diff", fmt] => {
                 *fmt == LOG_FORMAT
             }
+            ["log", "--first-parent", "--no-show-signature", "--no-textconv", "--no-ext-diff", max, fmt, "HEAD", "--", "WILL"] => {
+                *max == HISTORY_MAX_COUNT && *fmt == HISTORY_FORMAT
+            }
+            // フィルタ（smudge・textconv）を通さない、blob そのもの
+            ["cat-file", "blob", spec] => spec.strip_suffix(":WILL").is_some_and(valid_commit),
             _ => false,
         },
         "gh" => match a.as_slice() {
@@ -169,7 +185,7 @@ fn leaks_args_ok(a: &[&str]) -> bool {
         }
 }
 
-fn call(
+pub(crate) fn call(
     runner: &dyn Runner,
     program: &str,
     args: &[&str],
@@ -1272,6 +1288,104 @@ mod tests {
     }
 
     #[test]
+    fn the_history_commands_are_allowed_only_in_their_exact_shape() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let log = |extra: &[&str]| -> Vec<String> {
+            let mut v = s(&[
+                "log",
+                "--first-parent",
+                "--no-show-signature",
+                "--no-textconv",
+                "--no-ext-diff",
+                HISTORY_MAX_COUNT,
+                HISTORY_FORMAT,
+                "HEAD",
+                "--",
+                "WILL",
+            ]);
+            v.extend(s(extra));
+            v
+        };
+        assert!(read_only("git", &log(&[])));
+        for ok in [format!("{sha}:WILL"), format!("{sha256}:WILL")] {
+            assert!(read_only("git", &s(&["cat-file", "blob", &ok])), "{ok}");
+        }
+        // 引数の追加・差し替え・並べ替えは、どれも呼ばない
+        assert!(!read_only("git", &log(&["--textconv"])));
+        assert!(!read_only("git", &log(&["-p"])));
+        let mut changed = log(&[]);
+        changed[5] = "--max-count=202".into();
+        assert!(!read_only("git", &changed));
+        let mut changed = log(&[]);
+        changed[5] = "--max-count=201 ".into();
+        assert!(!read_only("git", &changed));
+        for (i, other) in [
+            (1, "--all"),
+            (2, "--show-signature"),
+            (3, "--textconv"),
+            (4, "--ext-diff"),
+            (7, "origin/main"),
+            (7, "--all"),
+            (9, "other"),
+            (9, ".gitattributes"),
+            (8, "-x"),
+        ] {
+            let mut v = log(&[]);
+            v[i] = other.into();
+            assert!(!read_only("git", &v), "{i} {other}");
+        }
+        let mut changed = log(&[]);
+        changed[6] = "--format=%H %an".into();
+        assert!(!read_only("git", &changed));
+        let mut missing = log(&[]);
+        missing.remove(1);
+        assert!(!read_only("git", &missing), "--first-parent が無い");
+        // cat-file は blob だけ。commit ID の形（小文字の16進40・64桁）と、固定の WILL だけ
+        for bad in [
+            format!("{sha}:OTHER"),
+            format!("{sha}:WILL "),
+            format!("{sha}:./WILL"),
+            format!("{sha}:WILL:x"),
+            "HEAD:WILL".to_string(),
+            "main:WILL".to_string(),
+            format!("{}:WILL", sha.to_uppercase()),
+            format!("{}:WILL", &sha[..39]),
+            format!("{sha}a:WILL"),
+            format!("-{}:WILL", &sha[1..]),
+            "--batch:WILL".to_string(),
+            ":WILL".to_string(),
+        ] {
+            assert!(!read_only("git", &s(&["cat-file", "blob", &bad])), "{bad}");
+        }
+        for args in [
+            vec!["cat-file", "-p", "x:WILL"],
+            vec!["cat-file", "--textconv", "x:WILL"],
+            vec!["cat-file", "--filters", "x:WILL"],
+            vec!["cat-file", "blob", "--textconv", "x:WILL"],
+            vec!["cat-file", "commit", "x:WILL"],
+            vec!["cat-file", "blob"],
+            vec!["show", "x:WILL"],
+            vec!["--git-dir=/x", "cat-file", "blob", "x:WILL"],
+            vec!["-c", "core.pager=x", "log"],
+        ] {
+            assert!(!read_only("git", &s(&args)), "{args:?}");
+        }
+        // 他のプログラムには効かない
+        assert!(!read_only("gh", &log(&[])));
+        assert!(!read_only(
+            "gitleaks",
+            &s(&["cat-file", "blob", &format!("{sha}:WILL")])
+        ));
+        assert!(valid_commit(sha) && valid_commit(sha256));
+        assert!(
+            !valid_commit("")
+                && !valid_commit(&format!("{sha}a"))
+                && !valid_commit(&"g".repeat(40))
+        );
+    }
+
+    #[test]
     fn a_refused_call_never_reaches_the_runner() {
         let fake = Fake::new(|_, _| Some(out(0, "")));
         let got = call(&fake, "git", &["push"], None, GIT_LIMITS);
@@ -1457,6 +1571,7 @@ mod tests {
             author: String::new(),
             warn_after: chrono::TimeDelta::days(30),
             grace: chrono::TimeDelta::days(30),
+            change_cooldown: chrono::TimeDelta::days(14),
             short: false,
             human_digest: None,
             owned: actions

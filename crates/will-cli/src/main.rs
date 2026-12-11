@@ -5,6 +5,7 @@ mod output;
 mod commands;
 mod error;
 mod github;
+mod history_git;
 mod inspect;
 mod keys;
 mod local;

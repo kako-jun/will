@@ -8,12 +8,16 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use will_core::history::{Body, Candidate, Completeness, Notice, RawHistory};
 use will_core::pulse::Comment;
 
 use crate::error::CliError;
+use crate::history_git;
+use crate::inspect::SystemRunner;
 use crate::platform::{
-    Platform, Posted, PulseIssue, Warning, Warnings, Watch, PULSE_TITLE, TRIGGER_MARKER,
-    WARNING_MARKER, WARNING_TITLE, WATCHER_LOGIN,
+    change_marker, parse_change_marker, ChangeNotice, Platform, Posted, PulseIssue, Warning,
+    Warnings, Watch, CHANGE_TITLE_PREFIX, PULSE_TITLE, TRIGGER_MARKER, WARNING_MARKER,
+    WARNING_TITLE, WATCHER_LOGIN,
 };
 
 pub struct LocalStore {
@@ -42,6 +46,9 @@ struct Issue {
     created_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     closed: bool,
+    /// 試験用: 作成の後に編集されたことにする（GitHub の `lastEditedAt` の代わり）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    edited: bool,
     #[serde(default)]
     comments: Vec<StoredComment>,
 }
@@ -119,9 +126,14 @@ impl Platform for LocalStore {
             .unwrap_or_else(Utc::now)
     }
 
-    fn read_will(&self) -> Result<String, CliError> {
+    /// 保存先が git の作業ツリーなら、その履歴（commit 済みの WILL だけ）を読む。
+    /// そうでなければ、`<dir>/WILL` 1つだけの履歴として扱う。
+    fn will_history(&self) -> Result<RawHistory, CliError> {
+        if self.dir.join(".git").exists() {
+            return history_git::read(&SystemRunner, &self.dir);
+        }
         let path = self.dir.join("WILL");
-        std::fs::read_to_string(&path).map_err(|e| {
+        let text = std::fs::read_to_string(&path).map_err(|e| {
             CliError::Unavailable(if e.kind() == std::io::ErrorKind::NotFound {
                 format!(
                     "手元の保存先に WILL がありません（push の代わりに {} へ置いてください）",
@@ -130,7 +142,78 @@ impl Platform for LocalStore {
             } else {
                 format!("{}: {e}", path.display())
             })
+        })?;
+        Ok(RawHistory {
+            candidates: vec![Candidate {
+                commit: "local".into(),
+                time: None,
+                body: Body::Text(text),
+            }],
+            completeness: Completeness::Complete,
         })
+    }
+
+    fn change_notices(&self) -> Result<Vec<ChangeNotice>, CliError> {
+        let mut notices = Vec::new();
+        for issue in self.load()?.issues {
+            if !issue.title.starts_with(CHANGE_TITLE_PREFIX) || issue.author != WATCHER_LOGIN {
+                continue;
+            }
+            let (Some((seq, digest)), Some(opened_at)) =
+                (parse_change_marker(&issue.body), issue.created_at)
+            else {
+                continue;
+            };
+            notices.push(ChangeNotice {
+                number: issue.number,
+                notice: Notice {
+                    seq,
+                    digest,
+                    opened_at,
+                },
+                open: !issue.closed,
+                edited: issue.edited,
+            });
+        }
+        Ok(notices)
+    }
+
+    fn open_change_notice(
+        &self,
+        seq: u64,
+        digest: &str,
+        body: &str,
+    ) -> Result<ChangeNotice, CliError> {
+        let mut store = self.load()?;
+        let opened_at = store.now.unwrap_or_else(Utc::now);
+        let number = Self::next_number(&store);
+        store.issues.push(Issue {
+            number,
+            title: format!("{CHANGE_TITLE_PREFIX} seq {seq}"),
+            body: format!("{}\n{body}", change_marker(seq, digest)),
+            author: WATCHER_LOGIN.into(),
+            created_at: Some(opened_at),
+            closed: false,
+            edited: false,
+            comments: Vec::new(),
+        });
+        self.save(&store)?;
+        Ok(ChangeNotice {
+            number,
+            notice: Notice {
+                seq,
+                digest: digest.to_string(),
+                opened_at,
+            },
+            open: true,
+            edited: false,
+        })
+    }
+
+    fn close_change_notice(&self, number: u64) -> Result<(), CliError> {
+        let mut store = self.load()?;
+        Self::issue_mut(&mut store, number)?.closed = true;
+        self.save(&store)
     }
 
     fn ensure_pulse_issue(&self) -> Result<PulseIssue, CliError> {
@@ -149,6 +232,7 @@ impl Platform for LocalStore {
             author: String::new(),
             created_at: None,
             closed: false,
+            edited: false,
             comments: Vec::new(),
         });
         self.save(&store)?;
@@ -231,6 +315,7 @@ impl Platform for LocalStore {
             author: WATCHER_LOGIN.into(),
             created_at: Some(opened_at),
             closed: false,
+            edited: false,
             comments: Vec::new(),
         });
         self.save(&store)?;

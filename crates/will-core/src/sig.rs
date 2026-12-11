@@ -45,3 +45,17 @@ pub fn verify(author: &str, namespace: &str, message: &[u8], armored: &str) -> b
     };
     key.verify(namespace, message, &signature).is_ok()
 }
+
+/// 公開鍵の指紋（`SHA256:...`）。鍵コメントなど、鍵以外の文字は含まない。
+/// 差分の表示に、鍵の本文でなく指紋だけを出すために使う。
+pub fn fingerprint(public_key: &str) -> Option<String> {
+    parse_ed25519(public_key).map(|k| k.fingerprint(ssh_key::HashAlg::Sha256).to_string())
+}
+
+/// 2つの公開鍵が、同じ鍵（鍵コメントの違いは無視）か。どちらかが読めなければ「違う」。
+pub fn same_key(a: &str, b: &str) -> bool {
+    match (parse_ed25519(a), parse_ed25519(b)) {
+        (Some(a), Some(b)) => a.key_data() == b.key_data(),
+        _ => false,
+    }
+}

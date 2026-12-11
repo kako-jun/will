@@ -9,12 +9,35 @@ reply() {
 case "$*" in
   *"--method POST"*"/comments"*) cat > /dev/null; reply posted-comment ;;
   *"--method POST"*) cat > /dev/null; reply posted-issue ;;
+  *"lastEditedAt"*)
+    # 通知の Issue の編集の記録（まとめて問い合わせる）。$FAKE/edited-<番号> があれば編集済み
+    out=""
+    i=0
+    for arg in "$@"; do
+      case "$arg" in n[0-9]*=*) num=${arg#*=}
+        if [ -f "$FAKE/edited-$num" ]; then e='"2020-01-01T00:00:00Z"'; else e=null; fi
+        out="$out\"i$i\":{\"number\":$num,\"lastEditedAt\":$e,\"includesCreatedEdit\":false,\"userContentEdits\":{\"totalCount\":0},\"timelineItems\":{\"totalCount\":0}},"
+        i=$((i+1)) ;; esac
+    done
+    printf '%s\n' "{\"data\":{\"repository\":{${out%,}}}}" ;;
+  *"commits?path=WILL"*)
+    # 履歴の一覧。ページごとに commits / commits-2 / commits-3 を返す（無ければ、WILL があれば1件、無ければ空）
+    case "$*" in *"page=2"*) f=commits-2 ;; *"page=3"*) f=commits-3 ;; *) f=commits ;; esac
+    if [ -f "$FAKE/$f" ]; then cat "$FAKE/$f"
+    elif [ "$f" = commits ] && [ -f "$FAKE/WILL" ]; then printf '%s\n' '[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2020-01-01T00:00:00Z"}}}]'
+    else printf '%s\n' '[]'; fi ;;
   *"issues?state=all"*) reply issues ;;
   *"issues?state=open"*) reply open-issues ;;
   *"/issues/1/comments?"*) reply comments-1 ;;
   *"/issues/2/comments?"*) reply comments-2 ;;
   *"contents/WILL"*)
-    if [ -f "$FAKE/WILL" ]; then cat "$FAKE/WILL"; else printf '%s\n' "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
+    # commit ごとの中身は WILL-<sha>。404-<sha> があればその commit では無い。どちらも無ければ WILL
+    for last; do :; done
+    sha=$(printf '%s' "$last" | sed 's/.*ref=//')
+    if [ -f "$FAKE/404-$sha" ]; then printf '%s\n' "gh: Not Found (HTTP 404)" >&2; exit 1
+    elif [ -f "$FAKE/WILL-$sha" ]; then cat "$FAKE/WILL-$sha"
+    elif [ -f "$FAKE/WILL" ]; then cat "$FAKE/WILL"
+    else printf '%s\n' "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
   *"graphql"*) reply graphql ;;
   *"actions/runs"*) reply runs ;;
   "api user") reply user ;;
