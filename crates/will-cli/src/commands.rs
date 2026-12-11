@@ -257,6 +257,10 @@ pub fn sign(key: Option<PathBuf>, allow_short: bool) -> Result<(), CliError> {
         }
     }
     say!("署名しました（seq {}）。", parsed.seq);
+    say!(
+        "注意: すでに有効な WILL がある場合、この seq は push しても、見張りが通知してから、いま有効な版の change_cooldown（書かなければ{}日）が過ぎるまで効きません。待ちの長さは、この版でなく旧い版の値で決まります。署名者（author）を変える時は、旧い鍵での ping も要ります。",
+        will::DEFAULT_CHANGE_COOLDOWN_DAYS
+    );
     if parsed.short {
         say!("注意: {SHORT_NOTICE}。ping・status・tick にも --allow-short が要ります。本番には使わないでください。");
     }
