@@ -223,3 +223,62 @@ fn a_critical_extension_makes_every_command_refuse() {
         .stderr(contains("critical"));
     assert!(!is_signed(root));
 }
+
+#[test]
+fn sign_reports_extension_fields_and_a_past_not_later_than() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    let template = init(root);
+    let text = template
+        .replace(
+            "action = \"preserve\"\n",
+            "action = \"relax\"\nrelax = { mode = \"pre-granted\", license = \"MIT\", not_later_than = \"2001-01-01\" }\n\n[ext.\"a/b/1\"]\ncritical = false\nchild_name = \"x\"\n",
+        );
+    fs::write(root.join("work/WILL"), text).unwrap();
+    will(root, &["sign"])
+        .assert()
+        .success()
+        .stdout(contains("欄: child_name"))
+        .stdout(contains("個人情報"))
+        .stdout(contains("過去の日付"));
+}
+
+#[test]
+fn sign_catches_secrets_hidden_after_author_line_comments_and_fake_signature_lines() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    let template = init(root);
+    let author_line = template
+        .lines()
+        .find(|l| l.starts_with("author"))
+        .unwrap()
+        .to_string();
+    let with_comment = template.replacen(
+        &author_line,
+        &format!("{author_line} # ghp_{}", "a".repeat(30)),
+        1,
+    );
+    // 人向けの文に、署名風の1行の後ろへ秘密を置く（指紋が合うよう直す）
+    let human = template.split("```will").next().unwrap().to_string()
+        + "-----BEGIN SSH SIGNATURE-----\nAKIAIOSFODNN7EXAMPLE\n\n";
+    let digest = will_core::will::human_digest(&human);
+    let machine = template.split_once("```will").unwrap().1;
+    let machine: String = machine
+        .lines()
+        .map(|l| {
+            if l.starts_with("human_digest") {
+                format!("human_digest = \"{digest}\"\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let with_fake_signature = format!("{human}```will{machine}");
+    for text in [with_comment, with_fake_signature] {
+        fs::write(root.join("work/WILL"), &text).unwrap();
+        will(root, &["sign"]).assert().code(1).stderr(
+            contains("秘密らしい文字列").and(contains("https://github.com/<owner>/<repo>")),
+        );
+        assert_eq!(fs::read_to_string(root.join("work/WILL")).unwrap(), text);
+    }
+}

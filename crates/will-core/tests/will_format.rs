@@ -1062,3 +1062,197 @@ fn digest_covers_only_the_text_before_the_fence() {
     // 囲みが正しくなければ、人向けの文を切り出さない
     assert_eq!(human_text("人向けだけ\n"), None);
 }
+
+// ---- 上限（大きさ・件数） ----
+
+fn owned_item(i: usize) -> String {
+    format!(
+        "[[owned]]\nid = \"r{i}\"\nkind = \"github-repo\"\nref = \"github.com/example/r{i}\"\naction = \"preserve\"\n"
+    )
+}
+
+#[test]
+fn item_counts_have_an_upper_bound() {
+    let key = Key::new();
+    let with = |n: usize| {
+        let items: String = (1..n).map(owned_item).collect();
+        with_extra(&key.public, &items)
+    };
+    // 元の1件 + 追加の件数
+    ok(&with(will_core::will::MAX_ITEMS));
+    assert!(rejected(&with(will_core::will::MAX_ITEMS + 1)).contains("上限"));
+}
+
+#[test]
+fn rented_stanch_and_ext_counts_have_upper_bounds() {
+    let n = will_core::will::MAX_ITEMS + 1;
+    let rented: String = (0..n)
+        .map(|i| {
+            format!(
+                "[[rented]]\nid = \"d{i}\"\nkind = \"domain\"\nref = \"d{i}.example\"\nprovider = \"p\"\naction = \"close\"\nclose = {{ export_window = \"1d\" }}\n"
+            )
+        })
+        .collect();
+    assert!(rejected(&extra(&rented)).contains("上限"));
+    let stanch: String = (0..n)
+        .map(|i| {
+            format!("[[stanch]]\nstep = \"stop-billing\"\nwhen = \"first\"\nref = \"a:b{i}\"\n")
+        })
+        .collect();
+    assert!(rejected(&extra(&stanch)).contains("上限"));
+    let ext = |count: usize| -> String {
+        (0..count)
+            .map(|i| format!("[ext.\"a/x{i}/1\"]\ncritical = false\n"))
+            .collect()
+    };
+    ok(&extra(&ext(will_core::will::MAX_EXT)));
+    assert!(rejected(&extra(&ext(will_core::will::MAX_EXT + 1))).contains("上限"));
+}
+
+#[test]
+fn oversized_input_is_refused_quickly_without_parsing() {
+    let key = Key::new();
+    let started = std::time::Instant::now();
+    // 2万件・約60MB
+    let items: String = (0..20_000).map(|i| owned_item(i + 1000)).collect();
+    let big = with_extra(&key.public, &items.repeat(30));
+    assert!(big.len() > 50_000_000, "{}", big.len());
+    assert!(rejected(&big).contains("大きすぎます"));
+    assert!(matches!(
+        load(&big),
+        Err(WillError::Unreadable(m)) if m.contains("大きすぎます")
+    ));
+    assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
+}
+
+#[test]
+fn byte_limit_boundary() {
+    let key = Key::new();
+    let max = will_core::will::MAX_BYTES;
+    // コメントで埋めて、長さをちょうど合わせる
+    let make = |len: usize| {
+        let base = with_extra(&key.public, "# ");
+        let missing = len - base.len();
+        let t = base.replacen("# \n", &format!("# {}\n", "a".repeat(missing)), 1);
+        assert_eq!(t.len(), len);
+        t
+    };
+    ok(&make(max));
+    assert!(rejected(&make(max + 1)).contains("大きすぎます"));
+}
+
+// ---- 拡張の本文の上限 ----
+
+#[test]
+fn extension_body_is_bounded_and_its_fields_are_reported() {
+    let will = ok(&extra(
+        "[ext.\"a/b/1\"]\ncritical = false\nreviewers = [\"x\"]\nlevel = 2",
+    ));
+    assert_eq!(
+        will.ignored_extension_fields,
+        [(
+            "a/b/1".to_string(),
+            vec!["level".to_string(), "reviewers".to_string()]
+        )]
+    );
+    let fields = |n: usize| -> String { (0..n).map(|i| format!("f{i} = 1\n")).collect() };
+    let max = will_core::will::MAX_EXT_FIELDS;
+    ok(&extra(&format!(
+        "[ext.\"a/b/1\"]\ncritical = false\n{}",
+        fields(max)
+    )));
+    assert!(rejected(&extra(&format!(
+        "[ext.\"a/b/1\"]\ncritical = false\n{}",
+        fields(max + 1)
+    )))
+    .contains("大きすぎます"));
+    // 1つの値が長すぎる（個人情報の置き場にされない）
+    let long = "x".repeat(will_core::will::MAX_EXT_BYTES);
+    assert!(rejected(&extra(&format!(
+        "[ext.\"a/b/1\"]\ncritical = false\nnote = \"{long}\""
+    )))
+    .contains("大きすぎます"));
+    ok(&extra(
+        "[ext.\"a/b/1\"]\ncritical = false\nnote = \"short\"",
+    ));
+}
+
+// ---- フェンスの判定 ----
+
+#[test]
+fn fences_of_other_languages_that_merely_start_with_will_are_ordinary_blocks() {
+    let key = Key::new();
+    for info in ["willow", "willing", "will2", "willful text"] {
+        let text = document(&key.public).replacen(
+            "# WILL\n",
+            &format!("# WILL\n\n```{info}\nx\n```\n"),
+            1,
+        );
+        ok(&text);
+    }
+    // will 自身（後ろに語が続くものを含む）は、紛らわしいので全体を拒む
+    for info in ["will", "WILL", "will toml"] {
+        let text = document(&key.public).replacen(
+            "# WILL\n",
+            &format!("# WILL\n\n```{info}\nx\n```\n"),
+            1,
+        );
+        rejected(&text);
+    }
+}
+
+// ---- GitHub の名前 ----
+
+#[test]
+fn github_logins_follow_githubs_rules() {
+    for good in ["a", "heir-a", "A1", "a-b-c", &"a".repeat(39)] {
+        ok(&domain_with(
+            "\"github:heir-a\"",
+            &format!("\"github:{good}\""),
+        ));
+    }
+    for bad in ["a_b", "a.b", "-a", "a-", "a--b", &"a".repeat(40), "日本"] {
+        rejected(&domain_with(
+            "\"github:heir-a\"",
+            &format!("\"github:{bad}\""),
+        ));
+    }
+}
+
+#[test]
+fn repository_refs_use_login_and_repository_name_rules() {
+    let key = Key::new();
+    let with_ref =
+        |target: &str| document(&key.public).replacen("github.com/example/notes", target, 1);
+    for good in [
+        "github.com/a-b/notes",
+        "github.com/example/my_repo.v2",
+        &format!("github.com/example/{}", "r".repeat(100)),
+    ] {
+        ok(&with_ref(good));
+    }
+    for bad in [
+        "github.com/a_b/notes",
+        "github.com/-a/notes",
+        "github.com/a--b/notes",
+        "github.com/a.b/notes",
+        "github.com/example/notes.git",
+        &format!("github.com/example/{}", "r".repeat(101)),
+        &format!("github.com/{}/notes", "a".repeat(40)),
+    ] {
+        rejected(&with_ref(bad));
+    }
+}
+
+// ---- dry-run の relax の文面 ----
+
+#[test]
+fn relax_dry_run_does_not_assert_legal_effect() {
+    let will = ok(&relax_with(
+        "{ mode = \"pre-granted\", license = \"MIT\", not_later_than = \"2040-01-01\" }",
+    ));
+    let text = Plan::from_will(&will).describe();
+    assert!(text.contains("と WILL に書かれています"), "{text}");
+    assert!(text.contains("法的な効力は未確認"), "{text}");
+    assert!(!text.contains("許諾は後から取り消せません"), "{text}");
+}

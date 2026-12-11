@@ -76,8 +76,11 @@ pub struct Will {
     /// `critical = false` で、この版が知らないので無視した拡張。dry-run に必ず出す。
     pub ignored_extensions: Vec<String>,
     /// 無視した拡張の、`critical` 以外の欄の名前（`will sign` が見せる）。
-    pub ignored_extension_fields: Vec<(String, Vec<String>)>,
+    pub ignored_extension_fields: ExtFields,
 }
+
+/// 拡張の名前と、`critical` 以外の欄の名前。
+pub type ExtFields = Vec<(String, Vec<String>)>;
 
 #[derive(Debug, Clone)]
 pub struct Owned {
@@ -948,9 +951,7 @@ fn convert_family(raw: RawFamily) -> Result<Family, String> {
 
 /// 拡張。この版は拡張を1つも実装していないので、知らないものとして扱う。
 /// critical（既定）なら全体を拒み、`critical = false` なら名前を記録して無視する。
-fn convert_ext(
-    raw: BTreeMap<String, toml::Table>,
-) -> Result<(Vec<String>, Vec<(String, Vec<String>)>), String> {
+fn convert_ext(raw: BTreeMap<String, toml::Table>) -> Result<(Vec<String>, ExtFields), String> {
     let mut ignored = Vec::new();
     let mut fields_seen = Vec::new();
     for (key, body) in raw {

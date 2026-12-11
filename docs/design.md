@@ -246,9 +246,9 @@ U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg...
 - `[[owned]]` / `[[rented]]` / `[[stanch]]` / `[family]` / `[ext.*]` 以外の節や、v0 で席だけの `conditions`・`change_cooldown` が書かれていても同じ扱い。`[ext.*]` は 3.5 の規則に従う
 - 改行は LF だけ。CR が1つでもあれば、`sign` は署名せず、読む側も「解釈できない」とする。署名はバイト列に対するものなので、git などが改行を変換すると壊れる。署名の前に黙って直すと、本人の手元と署名の対象が食い違うため、正規化はせず拒む（変換される環境では `.gitattributes` に `WILL text eol=lf`）
 - 人向けの文は、命令の形をしていても読まない。`execute --dry-run` は「人向けの文にあるが機械向けにない項目は実行されない」と明示する（#2・#10 のプロンプト注入対策）
-- `will sign` は、秘密らしい文字列が入っていたら署名を断る（#10 の「公開の WILL に秘密を書かせない」）。見るのは署名の対象の本文全体（人向けの文を含む。`author`・`human_digest` の行と署名は除く）
-  - **署名を断る（既知の形）**: 秘密鍵の囲み（`-----BEGIN ... PRIVATE KEY-----`）、主要なトークンの接頭辞（`ghp_` `gho_` `ghu_` `ghs_` `ghr_` `github_pat_` `glpat-` `AKIA` `ASIA` `xox?-` `sk-` `AIza`。接頭辞の後に十分な長さが続くものだけ）、メールアドレス（`local@domain.tld` の形。`@name` だけは数えない）
-  - **警告に留める（誤検出がありうる）**: 32文字以上で、大文字・小文字・数字をすべて含む、または16進だけの文字列。署名はできる
+- `will sign` は、秘密らしい文字列が入っていたら署名を断る（#10 の「公開の WILL に秘密を書かせない」）。見るのは署名の対象の本文全体（人向けの文を含む）。除くのは `author = "ssh-ed25519 ..."` と `human_digest = "sha256:..."` の**値の文字列だけ**で、同じ行のコメントなどは検査する。署名風の行があっても、以降の検査は続ける
+  - **署名を断る（既知の形）**: 秘密鍵の囲み（`-----BEGIN ... PRIVATE KEY-----`）、主要なトークンの接頭辞（`ghp_` `gho_` `ghu_` `ghs_` `ghr_` `github_pat_` `glpat-` `AKIA` `ASIA` `xox?-` `sk-` `sk_live_` `rk_live_` `npm_` `AIza`。接頭辞の後に十分な長さが続くものだけ）、メールアドレス（`local@domain.tld` の形。`@name` だけは数えない。`git@github.com:a/b` のような ssh のクローン URL は数えない）
+  - **警告に留める（誤検出がありうる）**: 32文字以上で、大文字・小文字・数字をすべて含む、16進だけ、または英小文字と数字だけ（`-` や `/` を含まない）で数字を含む文字列。署名はできる
   - 見つからなくても、秘密がないことは意味しない（既知の形と、長い乱数らしい文字列だけを見る）。読む側（`load`）は検査しない（すでに公開された WILL を、後から読めなくしないため）
 - `human_digest`（任意）は、**人向けの文（```will の囲みより前の全バイト）の SHA-256** を `sha256:<小文字16進64桁>` で書いたもの。読む側は、書かれていれば必ず照合し、1バイトでも違えば全体を「解釈できない」とする（署名の検証より前）。エラー文に正しい値を出すので、文を直したら、機械向けの記述を見直したうえで書き換える。`will init` のひな形は、正しい指紋を入れて作る。書かなくても読める（既存の WILL を壊さないため）。`will sign` は、書いてなければ、入れるべき値を案内する
 
@@ -275,11 +275,15 @@ U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg...
 
 **この版が受け付ける形（決まりごと）:**
 
+- **上限**: WILL 全体（署名を含む）は 256 KiB（262,144 バイト）まで（超えたら構文を読まずに拒む）。`[[owned]]` `[[rented]]` `[[stanch]]` はそれぞれ 200 件まで、`[ext.*]` は 32 件まで
+- 名前の検査: 継ぐ人と `github.com/<owner>/...` の owner は GitHub のログイン名の規則（英数字と `-`、先頭末尾と連続の `-` は不可、39文字まで）。リポジトリ名は英数字と `- _ .`、100文字まで、`.git` で終わらない
+- ```will の囲みの判定: 情報の最初の語が `will`（大文字小文字を区別しない）の囲みだけを数える。```willow などは別の言語名として普通のコードブロックに扱う
+
 - `[[owned]]`: `kind` は `github-repo` だけ。`provider` は書けない。行き先は preserve / inherit / publish / relax / close
 - `[[rented]]`: `kind` は `domain` / `server` / `d1-database` / `package-name`、`provider` 必須、行き先は inherit / close だけ（借り物は preserve・publish・relax できない）。`inherit` の `fallback` は `close` だけ
 - 持ち物と借り物で `id` は共通の名前空間（重複不可）
 - 行き先ごとの欄: `inherit` は `heirs`（`github:<名前>`、1〜10人、順位つき・重複なし）・`accept_within`（日数）・`fallback`（`close` / 持ち物は `preserve` も可）の3つが必須。`publish` は `publish = {mode, to}`（`mode` 省略時は `snapshot`、`snapshot` は `to` 必須で、公開前と別のリポジトリ。`flip` は `to` を書けない）。`relax` は `relax = {mode = "pre-granted", license, scope?, notice?, not_later_than?}`。`close` は `close = {export_window}`（日数）。行き先に無い欄は書けず、必要な欄が無くても拒む
-- `relax.license` は、権利を足す方向のものだけ（MIT / Apache-2.0 / BSD-2-Clause / BSD-3-Clause / ISC / 0BSD / Unlicense / CC0-1.0）。`rewrite`（方式 B）はこの版では解釈しない。`not_later_than` は実在する `YYYY-MM-DD`
+- `relax.license` は、権利を足す方向のものだけ（MIT / Apache-2.0 / BSD-2-Clause / BSD-3-Clause / ISC / 0BSD / Unlicense / CC0-1.0）。`rewrite`（方式 B）はこの版では解釈しない。`not_later_than` は実在する `YYYY-MM-DD`（過去の日付なら、`will sign` が「発動を待たず、すでに許諾が効いている」と警告する）
 - 期間は、実行に関わるもの（`accept_within`・`export_window`）は日数だけ（テスト用の分は `pulse` だけ）
 - `burdens` は personal-data / billing / vulnerabilities（重複不可）、`requests` は `["support-family"]` だけ（`[family]` が無ければ拒む）
 
@@ -347,7 +351,7 @@ dry-run（予行）では「今公開すると何が見えるか」を示す:
 - 細かい指定は `[ext."<名前>/<版>"]` に書く。**基本の行き先だけで意味が完結していること**が条件。拡張は、その実行の「やり方」を絞る・足すだけで、行き先そのもの（継ぐ→畳む 等）は変えない
 - `critical = true`（既定）: 知らない実装は WILL 全体を実行しない。`critical = false`: 知らない実装は拡張を無視し、基本の行き先どおりに扱う（無視したことを dry-run に必ず出す）
 - 拡張の名前は `<名前>/<版>`。名前は小文字・数字・`-` を `/` でつないだもの、版は先頭が 0 でない整数（例 `github/environment/1`）。この形でなければ拒む。`critical` は真偽値だけ
-- **この版は拡張を1つも実装していない**ので、`[ext.*]` は必ず「知らない拡張」として扱う。`critical`（既定）なら、`status` / `ping` / `tick` を含むすべてで「解釈できない」になる。`critical = false` なら読めて、名前が dry-run の「無視した拡張」と `will sign` の出力に出る。拡張の中身は読まない（名前だけを記録する）
+- **拡張の本文は読まない**ので、個人情報の置き場にされないよう上限を置く（1件あたり、`critical` 以外の欄は16個まで・全体で2048バイトまで）。`will sign` は無視する拡張の欄の名前を一覧で見せ、個人情報を書いていないか目で確かめるよう促す。**この版は拡張を1つも実装していない**ので、`[ext.*]` は必ず「知らない拡張」として扱う。`critical`（既定）なら、`status` / `ping` / `tick` を含むすべてで「解釈できない」になる。`critical = false` なら読めて、名前が dry-run の「無視した拡張」と `will sign` の出力に出る。拡張の中身は読まない（名前だけを記録する）
 - 知らない `format` の版は、他のキーを読む前に全体を拒む
 - 例: GitHub の環境の承認者、GitLab の保護された環境、将来プラットフォームが持つ「後継の設定」への写し。プラットフォームが本物の機能を持てば、拡張は「そちらへ設定を写す」形になり、独自コードは減る
 
