@@ -1374,7 +1374,7 @@ mod tests {
         assert!(!read_only("gh", &log(&[])));
         assert!(!read_only("gitleaks", &s(&["cat-file", "blob", &format!("{sha}:WILL")])));
         assert!(valid_commit(sha) && valid_commit(sha256));
-        assert!(!valid_commit("") && !valid_commit(&sha[..41]) && !valid_commit(&"g".repeat(40)));
+        assert!(!valid_commit("") && !valid_commit(&format!("{sha}a")) && !valid_commit(&"g".repeat(40)));
     }
 
     #[test]
