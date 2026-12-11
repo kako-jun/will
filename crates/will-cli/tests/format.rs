@@ -368,3 +368,56 @@ fn sign_scans_the_key_comment_inside_the_author_quotes() {
         .success()
         .stdout(contains("公開鍵のコメント"));
 }
+
+#[test]
+fn sign_scans_the_decoded_author_comment_with_toml_escapes() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    let template = init(root);
+    let author_line = template
+        .lines()
+        .find(|l| l.starts_with("author"))
+        .unwrap()
+        .to_string();
+    let close = author_line.rfind('"').unwrap();
+    let tail = "a1B2c3D4e5".repeat(3);
+    // `_` を TOML のエスケープで書く（生の文字には ghp_ が現れない）
+    for escaped in [
+        format!("ghp\\u005f{tail}"),
+        format!("ghp\\U0000005f{tail}"),
+        format!("ghp\\x5f{tail}"),
+        format!("g\\u0068p_{tail}"),
+    ] {
+        let mut edited = author_line.clone();
+        edited.insert_str(close, &format!(" {escaped}"));
+        let text = template.replacen(&author_line, &edited, 1);
+        fs::write(root.join("work/WILL"), &text).unwrap();
+        // 署名されない（秘密として断るか、この版が読めないエスケープとして拒む）
+        will(root, &["sign"]).assert().failure();
+        assert_eq!(fs::read_to_string(root.join("work/WILL")).unwrap(), text);
+    }
+}
+
+#[test]
+fn sign_refuses_an_escaped_author_comment_as_a_secret() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    let template = init(root);
+    let author_line = template
+        .lines()
+        .find(|l| l.starts_with("author"))
+        .unwrap()
+        .to_string();
+    let close = author_line.rfind('"').unwrap();
+    let mut edited = author_line.clone();
+    edited.insert_str(close, &format!(" ghp\\u005f{}", "a1B2c3D4e5".repeat(3)));
+    fs::write(
+        root.join("work/WILL"),
+        template.replacen(&author_line, &edited, 1),
+    )
+    .unwrap();
+    will(root, &["sign"])
+        .assert()
+        .code(1)
+        .stderr(contains("author の鍵コメント"));
+}

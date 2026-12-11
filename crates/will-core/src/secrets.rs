@@ -43,6 +43,20 @@ pub fn scan_value(value: &str) -> Vec<Finding> {
     findings
 }
 
+/// 復号した `author`（公開鍵）の、鍵コメントを検査する。`ssh-ed25519 <base64>` の部分は見ない。
+/// 生の本文の検査では、`\u005f` のような TOML のエスケープで書かれた鍵コメントが見えないため。
+pub fn scan_author_comment(author: &str) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    if let Some(tail) = author.trim().strip_prefix("ssh-ed25519 ") {
+        let base64 = tail
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || "+/=".contains(*c))
+            .count();
+        scan_line(&normalize(&tail[base64..]), 0, true, &mut findings);
+    }
+    findings
+}
+
 /// NFKC の代わりの、最小の正規化: 全角の ASCII（U+FF01〜U+FF5E）を半角にし、
 /// 不可視文字（ゼロ幅・soft hyphen・BOM・制御文字）を取り除く。他の互換文字は変換しない。
 fn normalize(text: &str) -> String {

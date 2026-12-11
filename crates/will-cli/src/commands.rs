@@ -284,6 +284,15 @@ fn refuse_secrets(body: &str, parsed: &Will) -> Result<(), CliError> {
         .collect();
     // 拡張の本文は読まれないので、復号した値にも検査をかける（それでも検査しきれない）
     let mut strong = strong;
+    // author の鍵コメントも、TOML を復号した値で見る（\u005f などのエスケープで書かれた秘密を見逃さない）
+    for found in secrets::scan_author_comment(&parsed.author) {
+        let text = format!("author の鍵コメント: {}", found.what);
+        if found.severity == Severity::Strong {
+            strong.push(text);
+        } else {
+            say!("警告: {text}があります。秘密でなければ、このまま署名できます。");
+        }
+    }
     for (name, values) in &parsed.ignored_extension_values {
         for found in values.iter().flat_map(|v| secrets::scan_value(v)) {
             let text = format!("拡張 {name} の値: {}", found.what);

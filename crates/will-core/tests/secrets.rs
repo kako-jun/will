@@ -249,3 +249,24 @@ fn decoded_values_are_scanned_with_scan_value() {
         .any(|f| f.severity == Severity::Strong && f.line == 0));
     assert!(scan_value("普通の文字列").is_empty());
 }
+
+#[test]
+fn the_decoded_author_comment_is_scanned_but_not_the_key() {
+    use will_core::secrets::scan_author_comment;
+    let token = format!("ghp_{}", "a1B2c3D4e5".repeat(3));
+    let strong_count = |a: &str| {
+        scan_author_comment(a)
+            .iter()
+            .filter(|f| f.severity == Severity::Strong)
+            .count()
+    };
+    assert!(scan_author_comment(KEY).is_empty());
+    assert_eq!(strong_count(&format!("{KEY} {token}")), 1);
+    assert_eq!(strong_count(&format!("{KEY} AKIAIOSFODNN7EXAMPLE")), 1);
+    // メール形は警告に落とす
+    let email = scan_author_comment(&format!("{KEY} me@example.com"));
+    assert_eq!(email.len(), 1);
+    assert_eq!(email[0].severity, Severity::Weak);
+    // 鍵の形でなければ何も見ない（読む側が author の形を拒む）
+    assert!(scan_author_comment("not a key").is_empty());
+}
