@@ -16,6 +16,14 @@ const MAX_DAYS: i64 = 36_500;
 const MAX_MINUTES: i64 = 1_440;
 /// 継ぐ人の候補の上限。
 const MAX_HEIRS: usize = 10;
+/// WILL 全体（署名を含む）の大きさの上限。これを超えたら、読まずに拒む。
+pub const MAX_BYTES: usize = 256 * 1024;
+/// `[[owned]]` `[[rented]]` `[[stanch]]` それぞれの件数の上限。
+pub const MAX_ITEMS: usize = 200;
+/// `[ext.*]` の件数、1件あたりの欄の数と大きさの上限。
+pub const MAX_EXT: usize = 32;
+pub const MAX_EXT_FIELDS: usize = 16;
+pub const MAX_EXT_BYTES: usize = 2048;
 const MAX_URL: usize = 200;
 const MAX_REF: usize = 253;
 const DIGEST_PREFIX: &str = "sha256:";
@@ -67,6 +75,8 @@ pub struct Will {
     pub family: Option<Family>,
     /// `critical = false` で、この版が知らないので無視した拡張。dry-run に必ず出す。
     pub ignored_extensions: Vec<String>,
+    /// 無視した拡張の、`critical` 以外の欄の名前（`will sign` が見せる）。
+    pub ignored_extension_fields: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +298,7 @@ pub fn load(text: &str) -> Result<Will, WillError> {
 
 /// `allow_short` は、分単位の短い期間（テスト用）を読むことを呼ぶ側が明示した時だけ真にする。
 pub fn load_with(text: &str, allow_short: bool) -> Result<Will, WillError> {
+    check_size(text)?;
     require_lf(text)?;
     let (signed, signature) = sig::split(text).ok_or_else(|| {
         WillError::BadSignature("署名がありません（または署名の後に文字があります）".into())
@@ -312,6 +323,7 @@ pub fn parse_unsigned(document: &str) -> Result<Will, WillError> {
 }
 
 pub fn parse_unsigned_with(document: &str, allow_short: bool) -> Result<Will, WillError> {
+    check_size(document)?;
     require_lf(document)?;
     let (human, block) = split_human_and_machine(document).map_err(WillError::Unreadable)?;
     let table: toml::Table = toml::from_str(&block)
@@ -357,6 +369,17 @@ pub fn human_digest(human_text: &str) -> String {
 /// 人向けの文（```will の囲みより前の全部）を返す。囲みが正しく1つでなければ `None`。
 pub fn human_text(document: &str) -> Option<&str> {
     split_human_and_machine(document).ok().map(|(h, _)| h)
+}
+
+/// 大きすぎる入力は、構文を読む前に拒む（件数・長さで時間と記憶を使わせない）。
+fn check_size(text: &str) -> Result<(), WillError> {
+    if text.len() > MAX_BYTES {
+        return Err(WillError::Unreadable(format!(
+            "WILL が大きすぎます（{} バイト。上限は {MAX_BYTES} バイト）",
+            text.len()
+        )));
+    }
+    Ok(())
 }
 
 /// 署名はバイト列に対するもの。git などが改行を変えると壊れるので、LF 以外は署名もせず読みもしない。
@@ -405,8 +428,10 @@ fn looks_like_will_fence(line: &str) -> bool {
     else {
         return false;
     };
-    let info = line.trim_start_matches(marker).trim_start();
-    info.get(..4)
+    // 情報の最初の語が will の時だけ（```willow などは別の言語名）
+    line.trim_start_matches(marker)
+        .split_whitespace()
+        .next()
         .is_some_and(|word| word.eq_ignore_ascii_case("will"))
 }
 
@@ -433,6 +458,16 @@ fn convert(raw: Raw, allow_short: bool) -> Result<Will, String> {
     let (warn_after, short_warn) = period("warn_after", &raw.pulse.warn_after, allow_short)?;
     let (grace, short_grace) = period("grace", &raw.pulse.grace, allow_short)?;
 
+    for (name, count, max) in [
+        ("[[owned]]", raw.owned.len(), MAX_ITEMS),
+        ("[[rented]]", raw.rented.len(), MAX_ITEMS),
+        ("[[stanch]]", raw.stanch.len(), MAX_ITEMS),
+        ("[ext.*]", raw.ext.len(), MAX_EXT),
+    ] {
+        if count > max {
+            return Err(format!("{name} が {count} 件あります（上限は {max} 件）"));
+        }
+    }
     let family = raw.family.map(convert_family).transpose()?;
 
     let mut ids = BTreeSet::new();
@@ -463,7 +498,7 @@ fn convert(raw: Raw, allow_short: bool) -> Result<Will, String> {
         });
     }
     let stanch = convert_stanch(raw.stanch)?;
-    let ignored_extensions = convert_ext(raw.ext)?;
+    let (ignored_extensions, ignored_extension_fields) = convert_ext(raw.ext)?;
 
     Ok(Will {
         seq: raw.seq,
@@ -477,6 +512,7 @@ fn convert(raw: Raw, allow_short: bool) -> Result<Will, String> {
         stanch,
         family,
         ignored_extensions,
+        ignored_extension_fields,
     })
 }
 
@@ -522,12 +558,7 @@ fn build_item(
                     item.kind
                 ));
             }
-            let valid_ref = item
-                .target
-                .strip_prefix("github.com/")
-                .and_then(|path| path.split_once('/'))
-                .is_some_and(|(owner, repo)| is_name(owner) && is_name(repo));
-            if !valid_ref {
+            if !is_github_repo_ref(&item.target) {
                 return Err(format!(
                     "{label}: ref は github.com/<owner>/<repo> の形です"
                 ));
@@ -697,8 +728,10 @@ fn convert_inherit(item: &RawItem, section: Section, label: &str) -> Result<Inhe
     for heir in raw_heirs {
         let name = heir
             .strip_prefix("github:")
-            .filter(|n| is_name(n))
-            .ok_or_else(|| format!("{label}: heirs の {heir:?} は \"github:<名前>\" の形です"))?;
+            .filter(|n| is_login(n))
+            .ok_or_else(|| {
+                format!("{label}: heirs の {heir:?} は \"github:<GitHub のログイン名>\" の形です")
+            })?;
         if heirs.iter().any(|h| h == name) {
             return Err(format!("{label}: heirs に {heir:?} が重複しています"));
         }
@@ -727,11 +760,7 @@ fn convert_inherit(item: &RawItem, section: Section, label: &str) -> Result<Inhe
 fn convert_publish(raw: &RawPublish, target: &str, label: &str) -> Result<Publish, String> {
     match (raw.mode.as_deref().unwrap_or("snapshot"), raw.to.as_deref()) {
         ("snapshot", Some(to)) => {
-            let valid = to
-                .strip_prefix("github.com/")
-                .and_then(|path| path.split_once('/'))
-                .is_some_and(|(owner, repo)| is_name(owner) && is_name(repo));
-            if !valid {
+            if !is_github_repo_ref(to) {
                 return Err(format!(
                     "{label}: publish.to は github.com/<owner>/<repo> の形です"
                 ));
@@ -857,17 +886,16 @@ fn convert_stanch(raw: Vec<RawStanch>) -> Result<Vec<Stanch>, String> {
             );
         }
         seen_last |= when_last;
-        let target = item
+        let well_formed = item
             .target
             .split_once(':')
-            .filter(|(provider, name)| is_name(provider) && is_name(name))
-            .map(|(_, name)| name)
-            .ok_or_else(|| {
-                format!(
+            .is_some_and(|(provider, name)| is_name(provider) && is_name(name));
+        if !well_formed {
+            return Err(format!(
                     "止血: ref = {:?} は \"<提供元>:<名前>\" の形です（カード番号や鍵そのものは書きません）",
-                    item.target
-                )
-            })?;
+                item.target
+            ));
+        }
         if names_a_credential(&item.target) {
             return Err(format!(
                 "止血: ref = {:?} は実行役自身の資格です。ここには書けません（最後に実行役が自分で手放します）",
@@ -920,8 +948,11 @@ fn convert_family(raw: RawFamily) -> Result<Family, String> {
 
 /// 拡張。この版は拡張を1つも実装していないので、知らないものとして扱う。
 /// critical（既定）なら全体を拒み、`critical = false` なら名前を記録して無視する。
-fn convert_ext(raw: BTreeMap<String, toml::Table>) -> Result<Vec<String>, String> {
+fn convert_ext(
+    raw: BTreeMap<String, toml::Table>,
+) -> Result<(Vec<String>, Vec<(String, Vec<String>)>), String> {
     let mut ignored = Vec::new();
+    let mut fields_seen = Vec::new();
     for (key, body) in raw {
         if !is_ext_key(&key) {
             return Err(format!(
@@ -938,9 +969,18 @@ fn convert_ext(raw: BTreeMap<String, toml::Table>) -> Result<Vec<String>, String
                 "拡張 {key:?} は critical で、この版は知りません。知らない拡張がある WILL は、全体を実行しません（無視してよい拡張には critical = false を書きます）"
             ));
         }
+        // 中身は読まないが、個人情報の置き場にされないよう、大きさに上限を置く
+        let fields: Vec<String> = body.keys().filter(|k| *k != "critical").cloned().collect();
+        let size = toml::to_string(&body).map_or(usize::MAX, |t| t.len());
+        if fields.len() > MAX_EXT_FIELDS || size > MAX_EXT_BYTES {
+            return Err(format!(
+                "拡張 {key:?} が大きすぎます（欄は {MAX_EXT_FIELDS} 個、全体で {MAX_EXT_BYTES} バイトまで）"
+            ));
+        }
+        fields_seen.push((key.clone(), fields));
         ignored.push(key);
     }
-    Ok(ignored)
+    Ok((ignored, fields_seen))
 }
 
 /// `<名前>/<版>`。名前は小文字・数字・`-` を `/` でつないだもの、版は先頭が 0 でない整数。
@@ -976,6 +1016,28 @@ fn is_rented_ref(s: &str) -> bool {
         && !s.starts_with('/')
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
+}
+
+/// GitHub のログイン名: 英数字と `-`（先頭と末尾は `-` 不可、連続不可）、39文字まで。
+fn is_login(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 39
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && !s.contains("--")
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// GitHub のリポジトリ名: `is_name` で、100文字まで、`.git` で終わらない。
+fn is_repo_name(s: &str) -> bool {
+    is_name(s) && s.len() <= 100 && !s.ends_with(".git")
+}
+
+/// `github.com/<ログイン名>/<リポジトリ名>`
+fn is_github_repo_ref(s: &str) -> bool {
+    s.strip_prefix("github.com/")
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(owner, repo)| is_login(owner) && is_repo_name(repo))
 }
 
 fn is_name(s: &str) -> bool {

@@ -229,8 +229,28 @@ pub fn sign(key: Option<PathBuf>, allow_short: bool) -> Result<(), CliError> {
             action_label(&item.action)
         );
     }
-    for name in &parsed.ignored_extensions {
-        say!("  拡張 {name} は、この版が知らないので無視します（critical = false）");
+    for (name, fields) in &parsed.ignored_extension_fields {
+        let fields = if fields.is_empty() {
+            "欄なし".to_string()
+        } else {
+            fields.join(", ")
+        };
+        say!("  拡張 {name} は、この版が知らないので無視します（critical = false）。欄: {fields}");
+    }
+    if !parsed.ignored_extensions.is_empty() {
+        say!("注意: 拡張の欄は読まれず、検査もされません。家族や子供の名前などの個人情報を書いていないか、目で確かめてください。");
+    }
+    let today = chrono::Utc::now().date_naive();
+    for item in &parsed.owned {
+        if let Action::Relax(relax) = &item.action {
+            if relax.not_later_than.is_some_and(|d| d < today) {
+                say!(
+                    "警告: {} の not_later_than（{}）は過去の日付です。発動を待たず、すでに許諾が効いている書き方になります（意図したものか確かめてください）。",
+                    item.id,
+                    relax.not_later_than.unwrap()
+                );
+            }
+        }
     }
     say!("署名しました（seq {}）。", parsed.seq);
     if parsed.short {
@@ -266,7 +286,7 @@ fn refuse_secrets(body: &str) -> Result<(), CliError> {
         return Ok(());
     }
     Err(CliError::Other(format!(
-        "秘密らしい文字列があるため、署名しません（公開される WILL に、トークン・鍵・メールアドレスは書きません）。\n  {}\n  書き換えて、もう一度 will sign を実行してください。",
+        "秘密らしい文字列があるため、署名しません（公開される WILL に、トークン・鍵・メールアドレスは書きません）。\n  {}\n  書き換えて、もう一度 will sign を実行してください。クローン URL は https://github.com/<owner>/<repo> の形にし、連絡先は連絡できる場所の URL にしてください。",
         strong.join("\n  ")
     )))
 }

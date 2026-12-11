@@ -164,7 +164,7 @@ fn describe_item(n: usize, item: &Item) -> String {
         )),
         Action::Relax(r) => {
             out.push_str(&format!(
-                "\n{n}. {place} — 緩める\n   本人が権利を持つ部分を {} でも使えるようにします（生前の条件付き許諾）。他の貢献者の部分は変わりません。\n",
+                "\n{n}. {place} — 緩める\n   本人が権利を持つ部分を {} でも使えるようにする、と WILL に書かれています（生前の条件付き許諾。法的な効力は未確認です）。他の貢献者の部分は、元のライセンスのままのはずです。\n",
                 r.license
             ));
             if r.fork_welcome_notice {
@@ -172,10 +172,10 @@ fn describe_item(n: usize, item: &Item) -> String {
             }
             if let Some(date) = r.not_later_than {
                 out.push_str(&format!(
-                    "   遅くとも {date} には、見張りが止まっていても許諾が効くよう書いてあります。\n"
+                    "   遅くとも {date} には、見張りが止まっていても許諾が効く、と書かれています。\n"
                 ));
             }
-            out.push_str("   許諾は後から取り消せません。\n");
+            out.push_str("   いったん許諾すると取り消せない性質のものです。実際に効くかどうかは、法的には未確認です。\n");
         }
         Action::Close(c) => out.push_str(&format!(
             "\n{n}. {place} — 畳む\n   利用者へ告知し、{}日の持ち出しの期間を置いてから消す・解約します。\n   戻せません。\n",
