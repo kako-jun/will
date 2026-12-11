@@ -122,6 +122,8 @@ pub enum Anomaly {
     },
     /// 同じ seq で中身が違う版がある。`resolved` は、見張りの通知の記録の指紋で1つに決まったか。
     SameSeqDifferent { seq: u64, resolved: bool },
+    /// 見張りの通知の Issue が、作成の後に編集されていた。待ちの起点に使わない。
+    NoticeEdited { number: u64 },
     /// 有効な seq から離れすぎた seq の版（有効にも保留にもしない）。
     SeqTooFar { seq: u64, effective: u64 },
     /// 有効な seq の並びに欠番がある。
@@ -155,6 +157,9 @@ impl Anomaly {
                     format!("seq {seq} に中身の違う版が複数あり、どれも有効にしません")
                 }
             }
+            Self::NoticeEdited { number } => format!(
+                "変更の通知の Issue #{number} は作成の後に編集されているため、待ちの起点として数えません（書き換えの疑い）"
+            ),
             Self::SeqTooFar { seq, effective } => format!(
                 "seq {seq} の版は、有効な seq {effective} から離れすぎているため、有効にも保留にもしません（上限 +{MAX_SEQ_JUMP}）"
             ),

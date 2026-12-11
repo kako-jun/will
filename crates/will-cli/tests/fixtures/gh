@@ -9,6 +9,11 @@ reply() {
 case "$*" in
   *"--method POST"*"/comments"*) cat > /dev/null; reply posted-comment ;;
   *"--method POST"*) cat > /dev/null; reply posted-issue ;;
+  *"lastEditedAt"*)
+    # 通知の Issue の編集の記録。$FAKE/edited-<番号> があれば編集済み
+    n=$(printf '%s\n' "$*" | sed 's/.*number=\([0-9]*\).*/\1/')
+    if [ -f "$FAKE/edited-$n" ]; then e='"2020-01-01T00:00:00Z"'; else e=null; fi
+    printf '%s\n' "{\"data\":{\"repository\":{\"issue\":{\"lastEditedAt\":$e,\"includesCreatedEdit\":false,\"userContentEdits\":{\"totalCount\":0},\"timelineItems\":{\"totalCount\":0}}}}}" ;;
   *"commits?path=WILL"*)
     # 履歴の一覧。ページごとに commits / commits-2 / commits-3 を返す（無ければ、WILL があれば1件、無ければ空）
     case "$*" in *"page=2"*) f=commits-2 ;; *"page=3"*) f=commits-3 ;; *) f=commits ;; esac

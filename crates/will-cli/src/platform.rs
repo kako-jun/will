@@ -77,6 +77,8 @@ pub struct ChangeNotice {
     pub number: u64,
     pub notice: Notice,
     pub open: bool,
+    /// 作成の後に、題か本文が編集された。書き込み権限者が過去の通知を書き換えて待ちの起点をずらせるので、数えない。
+    pub edited: bool,
 }
 
 pub struct Watch {

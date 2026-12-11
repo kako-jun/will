@@ -155,6 +155,47 @@ impl GitHub {
         serde_json::from_slice(&out).map_err(unreadable)
     }
 
+    /// 通知の Issue の題・本文が、作成の後に編集されたか（GraphQL の `lastEditedAt`・`includesCreatedEdit`・
+    /// `userContentEdits`・題の変更の記録）。REST の `created_at` は編集で変わらないので、
+    /// 書き込み権限者が bot の過去の Issue を自分の seq と指紋に書き換えると、待ちの起点を過去にずらせてしまう。
+    /// 取れない時は、数えずに不明の側へ倒す（エラー）。
+    fn was_edited(&self, number: u64) -> Result<bool, CliError> {
+        const QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){lastEditedAt includesCreatedEdit userContentEdits(first:1){totalCount} timelineItems(first:1,itemTypes:[RENAMED_TITLE_EVENT]){totalCount}}}}";
+        let (owner, name) = self.repo.split_once('/').unwrap_or_default();
+        let query = format!("query={QUERY}");
+        let owner = format!("owner={owner}");
+        let name = format!("name={name}");
+        let number = format!("number={number}");
+        let out = gh(
+            &[
+                "api", "graphql", "-f", &query, "-f", &owner, "-f", &name, "-F", &number,
+            ],
+            None,
+        )?;
+        let value: serde_json::Value = serde_json::from_slice(&out).map_err(unreadable)?;
+        let issue = value
+            .pointer("/data/repository/issue")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| {
+                CliError::Unavailable(format!("通知の Issue #{number} の編集の記録を読めません"))
+            })?;
+        let count = |p: &str| issue.pointer(p).and_then(serde_json::Value::as_u64);
+        let read = (
+            issue.get("lastEditedAt"),
+            issue.get("includesCreatedEdit").and_then(|v| v.as_bool()),
+            count("/userContentEdits/totalCount"),
+            count("/timelineItems/totalCount"),
+        );
+        match read {
+            (Some(last), Some(created), Some(edits), Some(renames)) => {
+                Ok(!last.is_null() || created || edits > 0 || renames > 0)
+            }
+            _ => Err(CliError::Unavailable(format!(
+                "通知の Issue #{number} の編集の記録が読めない形です"
+            ))),
+        }
+    }
+
     fn pulse_issues(&self) -> Result<Vec<Issue>, CliError> {
         let mut issues: Vec<Issue> = self.list("issues?state=all&per_page=100")?;
         issues.retain(|i| i.pull_request.is_none() && i.title == PULSE_TITLE);
@@ -366,6 +407,7 @@ impl Platform for GitHub {
             ) else {
                 continue;
             };
+            let edited = self.was_edited(issue.number)?;
             notices.push(ChangeNotice {
                 number: issue.number,
                 notice: Notice {
@@ -374,6 +416,7 @@ impl Platform for GitHub {
                     opened_at,
                 },
                 open: issue.state == "open",
+                edited,
             });
         }
         Ok(notices)
@@ -409,6 +452,7 @@ impl Platform for GitHub {
                 opened_at,
             },
             open: true,
+            edited: false,
         })
     }
 

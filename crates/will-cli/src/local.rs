@@ -46,6 +46,9 @@ struct Issue {
     created_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     closed: bool,
+    /// 試験用: 作成の後に編集されたことにする（GitHub の `lastEditedAt` の代わり）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    edited: bool,
     #[serde(default)]
     comments: Vec<StoredComment>,
 }
@@ -169,6 +172,7 @@ impl Platform for LocalStore {
                     opened_at,
                 },
                 open: !issue.closed,
+                edited: issue.edited,
             });
         }
         Ok(notices)
@@ -190,6 +194,7 @@ impl Platform for LocalStore {
             author: WATCHER_LOGIN.into(),
             created_at: Some(opened_at),
             closed: false,
+            edited: false,
             comments: Vec::new(),
         });
         self.save(&store)?;
@@ -201,6 +206,7 @@ impl Platform for LocalStore {
                 opened_at,
             },
             open: true,
+            edited: false,
         })
     }
 
@@ -226,6 +232,7 @@ impl Platform for LocalStore {
             author: String::new(),
             created_at: None,
             closed: false,
+            edited: false,
             comments: Vec::new(),
         });
         self.save(&store)?;
@@ -308,6 +315,7 @@ impl Platform for LocalStore {
             author: WATCHER_LOGIN.into(),
             created_at: Some(opened_at),
             closed: false,
+            edited: false,
             comments: Vec::new(),
         });
         self.save(&store)?;

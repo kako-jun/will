@@ -63,6 +63,11 @@ case "$*" in
     else
       printf '%s\n' "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1
     fi ;;
+  *"lastEditedAt"*)
+    # 通知の Issue の編集の記録。$FAKE/edited-<番号> があれば編集済み
+    n=$(printf '%s\n' "$*" | sed 's/.*number=\([0-9]*\).*/\1/')
+    if [ -f "$FAKE/edited-$n" ]; then e='"2020-01-01T00:00:00Z"'; else e=null; fi
+    printf '%s\n' "{\"data\":{\"repository\":{\"issue\":{\"lastEditedAt\":$e,\"includesCreatedEdit\":false,\"userContentEdits\":{\"totalCount\":0},\"timelineItems\":{\"totalCount\":0}}}}}" ;;
   *"commits?path=WILL"*)
     if [ -f "$FAKE/commits" ]; then cat "$FAKE/commits"
     elif [ -f "$FAKE/WILL" ]; then printf '%s\n' '[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2020-01-01T00:00:00Z"}}}]'
@@ -1294,9 +1299,46 @@ fn the_watcher_opens_one_change_notice_and_closes_it_when_it_goes_stale() {
         .success()
         .stdout(contains("変更の通知の Issue #"))
         .stdout(contains("を閉じました"));
+    // 取り消した版にも、取り消しの時刻の根拠として通知が1件残る（旧い保留の通知は閉じる）
     let notices = s.change_notices();
-    assert_eq!(notices.len(), 1);
+    assert_eq!(notices.len(), 2, "{}", s.calls());
     assert_eq!(notices[0]["state"], "closed");
+    assert_eq!(notices[1]["title"], "will: change seq 3");
+}
+
+#[test]
+fn an_edited_notice_is_not_counted_and_the_watcher_opens_a_fresh_one() {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    s.version(V1, 1, "30d");
+    s.version(V2, 2, "3d");
+    s.github_history(&[V2, V1]);
+    s.actions(&["tick"]).assert().success();
+    let first = s.change_notices()[0]["number"].as_u64().unwrap();
+    // 書き込み権限者が、通知の Issue を後から編集した（作成時刻は昔のまま）
+    fs::write(s.path(&format!("fake/edited-{first}")), "").unwrap();
+    s.actions(&["tick"])
+        .assert()
+        .success()
+        .stdout(contains("作成の後に編集されている"))
+        .stdout(contains("の通知を Issue #"));
+    assert_eq!(s.change_notices().len(), 2);
+}
+
+#[test]
+fn when_the_edit_record_cannot_be_read_the_state_is_unknown_and_nothing_is_written() {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    s.version(V1, 1, "30d");
+    s.version(V2, 2, "3d");
+    s.github_history(&[V2, V1]);
+    s.actions(&["tick"]).assert().success();
+    let before = s.writes().len();
+    s.actions(&["tick"])
+        .env("FAIL", "lastEditedAt")
+        .assert()
+        .code(4);
+    assert_eq!(s.writes().len(), before);
 }
 
 #[test]

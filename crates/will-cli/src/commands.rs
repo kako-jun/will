@@ -410,11 +410,16 @@ fn current(
     let notices = platform.change_notices()?;
     let comments = platform.pulses()?;
     let repo = platform.repo_id();
+    // 作成の後に編集された通知は、待ちの起点にも書き換えの検出にも数えない
+    let (notices, edited): (Vec<_>, Vec<_>) = notices.into_iter().partition(|n| !n.edited);
     let known: Vec<_> = notices.iter().map(|n| n.notice.clone()).collect();
-    let resolved = history::resolve(&history, &known, now, allow_short, &|w| {
+    let mut resolved = history::resolve(&history, &known, now, allow_short, &|w| {
         pulse::check(&comments, &w.author, &repo).accepted
     })
     .map_err(blocked)?;
+    resolved
+        .anomalies
+        .extend(edited.iter().map(|n| history::Anomaly::NoticeEdited { number: n.number }));
     Ok(Current {
         resolved,
         notices,
@@ -800,17 +805,29 @@ fn act_changes(
         .pending
         .as_ref()
         .filter(|p| !noticed(p.version.will.seq, &p.version.digest));
-    let keep = resolved
-        .pending
+    // 取り消しとして有効になった版にも、時刻の根拠として通知を1件残す（取り消しの時刻を固定する）
+    let recording = resolved
+        .unrecorded
         .as_ref()
-        .map(|p| (p.version.will.seq, p.version.digest.as_str()));
+        .filter(|v| !noticed(v.will.seq, &v.digest));
+    let keep: Vec<(u64, &str)> = resolved
+        .pending
+        .iter()
+        .map(|p| (p.version.will.seq, p.version.digest.as_str()))
+        .chain(
+            resolved
+                .unrecorded
+                .iter()
+                .map(|v| (v.will.seq, v.digest.as_str())),
+        )
+        .collect();
     let stale: Vec<u64> = judged
         .notices
         .iter()
-        .filter(|n| n.open && keep != Some((n.notice.seq, n.notice.digest.as_str())))
+        .filter(|n| n.open && !keep.contains(&(n.notice.seq, n.notice.digest.as_str())))
         .map(|n| n.number)
         .collect();
-    if opening.is_none() && stale.is_empty() {
+    if opening.is_none() && recording.is_none() && stale.is_empty() {
         return Ok(());
     }
     if let Err(reason) = platform.may_record() {
@@ -835,6 +852,21 @@ fn act_changes(
             notice.number,
             time(notice.notice.opened_at),
             period(pending.cooldown)
+        ));
+    }
+    if let Some(version) = recording {
+        let body = format!(
+            "@{owner}\n\nwill の見張り（試作）からの通知です。`WILL` の seq {seq} は、いま有効な版と実質の中身が同じ、同じ鍵で署名された版（取り消し）です。\n\n\
+             - これより前の保留の版は、この Issue を開いた時刻までに効いていなければ、置き換えられて効きません（取り消しの時刻の記録です）\n\
+             - この Issue を閉じても、記録は残ります\n\n\
+             予行だけです。何も消さず、誰にも渡さず、何も公開しません。\n",
+            owner = platform.owner(),
+            seq = version.will.seq,
+        );
+        let notice = platform.open_change_notice(version.will.seq, &version.digest, &body)?;
+        lines.push_str(&format!(
+            "  WILL の取り消し（seq {}）を Issue #{} に記録しました\n",
+            version.will.seq, notice.number
         ));
     }
     Ok(())
