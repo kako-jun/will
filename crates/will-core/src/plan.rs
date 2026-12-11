@@ -1,8 +1,6 @@
 //! 「いま発動したら何がどうなるか」の計画と、人の言葉の予行。
 //! 計画を実行する処理は、この版には存在しない。
 
-use chrono::TimeDelta;
-
 use crate::facts::{
     Evidence, Facts, Fetched, Finding, HistoryCounts, PublishFacts, RelaxFacts, Scan,
 };
@@ -145,10 +143,6 @@ fn step_label(step: StanchStep) -> &'static str {
         StanchStep::StopBilling => "課金の停止（stop-billing）",
         StanchStep::RevokeKeys => "鍵の無効化（revoke-keys）",
     }
-}
-
-fn days(d: TimeDelta) -> i64 {
-    d.num_days()
 }
 
 fn describe_item(n: usize, item: &Item, evidence: &Evidence) -> String {
