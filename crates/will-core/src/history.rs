@@ -28,6 +28,8 @@ use crate::will::{self, Will, WillError};
 pub const MAX_VERSIONS: usize = 200;
 /// 読む本文の合計の上限（バイト）。超えたら同じく「未確認」。
 pub const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// 有効な seq からこれより離れた seq の版は「異常」として有効にしない（巨大な seq で取り消しを封じる攻撃への対策）。
+pub const MAX_SEQ_JUMP: u64 = 1000;
 
 /// git の1つの commit にあった WILL の本文。
 #[derive(Debug, Clone)]
@@ -120,6 +122,8 @@ pub enum Anomaly {
     },
     /// 同じ seq で中身が違う版がある。`resolved` は、見張りの通知の記録の指紋で1つに決まったか。
     SameSeqDifferent { seq: u64, resolved: bool },
+    /// 有効な seq から離れすぎた seq の版（有効にも保留にもしない）。
+    SeqTooFar { seq: u64, effective: u64 },
     /// 有効な seq の並びに欠番がある。
     Gap { from: u64, to: u64 },
 }
@@ -151,6 +155,9 @@ impl Anomaly {
                     format!("seq {seq} に中身の違う版が複数あり、どれも有効にしません")
                 }
             }
+            Self::SeqTooFar { seq, effective } => format!(
+                "seq {seq} の版は、有効な seq {effective} から離れすぎているため、有効にも保留にもしません（上限 +{MAX_SEQ_JUMP}）"
+            ),
             Self::Gap { from, to } => {
                 format!("seq {from} の次が {to} で、間の seq が履歴にありません（欠番）")
             }
@@ -292,6 +299,8 @@ pub struct Resolved {
     pub effective: Version,
     /// 保留中の最大 seq の版（あれば）。
     pub pending: Option<Pending>,
+    /// 取り消しとして有効になったが、見張りの通知がまだ無い版。見張りが記録する（取り消しの時刻の根拠）。
+    pub unrecorded: Option<Version>,
     pub anomalies: Vec<Anomaly>,
     /// 既定ブランチの先頭の WILL の本文（手元との比較に使う）。
     pub tip_text: String,
@@ -464,40 +473,45 @@ pub fn resolve(
         }
     }
 
-    // 同じ seq で中身が違う版は、通知の記録の指紋で1つに決まる時だけ数える。決まらなければ、どれも数えない
-    let mut chain: Vec<Version> = Vec::new();
-    for (seq, versions) in by_seq {
-        match versions.len() {
-            1 => chain.extend(versions),
-            _ => {
-                let known = announced.get(&seq);
-                let matching: Vec<&Version> = versions
-                    .iter()
-                    .filter(|v| known.is_some_and(|k| k.contains(v.digest.as_str())))
-                    .collect();
-                if let [only] = matching.as_slice() {
-                    chain.push((*only).clone());
-                    anomalies.push(Anomaly::SameSeqDifferent {
-                        seq,
-                        resolved: true,
-                    });
-                } else {
-                    anomalies.push(Anomaly::SameSeqDifferent {
-                        seq,
-                        resolved: false,
-                    });
-                }
-            }
-        }
-    }
-    for pair in chain.windows(2) {
-        let (from, to) = (pair[0].will.seq, pair[1].will.seq);
+    // seq ごとの候補の組。同じ seq で中身が違う版は、評価の時に1つに決める（`pick`）
+    let groups: Vec<(u64, Vec<Version>)> = by_seq.into_iter().collect();
+    for pair in groups.windows(2) {
+        let (from, to) = (pair[0].0, pair[1].0);
         if to.saturating_sub(from) > 1 {
             anomalies.push(Anomaly::Gap { from, to });
         }
     }
-    let Some(first) = chain.first() else {
-        return Err(Blocked::NoValidVersion);
+    let mut conflicts: BTreeMap<u64, bool> = BTreeMap::new();
+    // 同じ seq の組から1つ選ぶ。旧い有効版の鍵で署名された側を先に（本人側）、残りは通知の指紋で
+    let mut pick = |seq: u64, versions: &[Version], key: Option<&str>| -> Option<Version> {
+        if let [only] = versions {
+            return Some(only.clone());
+        }
+        let own: Vec<&Version> = versions
+            .iter()
+            .filter(|v| key.is_some_and(|k| sig::same_key(k, &v.will.author)))
+            .collect();
+        let pool: Vec<&Version> = if own.is_empty() {
+            versions.iter().collect()
+        } else {
+            own
+        };
+        let chosen = if let [only] = pool.as_slice() {
+            Some((*only).clone())
+        } else {
+            let known = announced.get(&seq);
+            let matching: Vec<&&Version> = pool
+                .iter()
+                .filter(|v| known.is_some_and(|k| k.contains(v.digest.as_str())))
+                .collect();
+            if let [only] = matching.as_slice() {
+                Some((***only).clone())
+            } else {
+                None
+            }
+        };
+        conflicts.insert(seq, chosen.is_some());
+        chosen
     };
 
     // 最初の版は、旧い版が無いので待たずに有効。以降は、1つずつ、旧い版の待ちを通った版だけが有効になる
@@ -508,21 +522,73 @@ pub fn resolve(
             .map(|n| n.opened_at)
             .min()
     };
+    let mut start = 0;
+    let mut effective = loop {
+        let Some((seq, versions)) = groups.get(start) else {
+            return Err(Blocked::NoValidVersion);
+        };
+        start += 1;
+        if let Some(v) = pick(*seq, versions, None) {
+            break v;
+        }
+    };
     let mut cache: BTreeMap<String, Vec<DateTime<Utc>>> = BTreeMap::new();
-    let mut effective = first.clone();
     let mut pending = None;
-    for (k, version) in chain.iter().enumerate().skip(1) {
-        let last = k + 1 == chain.len();
+    let mut unrecorded: Option<Version> = None;
+    // 取り消しの範囲（`range_end` の手前まで）の版は、この時刻までに効いていなければ置き換えられる
+    let mut range_end = 0usize;
+    let mut limit = DateTime::<Utc>::MAX_UTC;
+    let total = groups.len();
+    let mut k = start;
+    while k < total {
+        let (seq, versions) = &groups[k];
+        let Some(version) = pick(*seq, versions, Some(&effective.will.author)) else {
+            k += 1;
+            continue;
+        };
+        if *seq > effective.will.seq.saturating_add(MAX_SEQ_JUMP) {
+            anomalies.push(Anomaly::SeqTooFar {
+                seq: *seq,
+                effective: effective.will.seq,
+            });
+            k += 1;
+            continue;
+        }
+        if k >= range_end {
+            range_end = 0;
+            limit = DateTime::<Utc>::MAX_UTC;
+            // 取り消し: いま有効な版の author の鍵で署名された、より大きい seq の、実質が同じ版。
+            // それより前の保留の版（別の author の版を含む）は、取り消しの通知の時刻までに効いていなければ置き換える
+            let revoker = (k + 1..total).rev().find_map(|j| {
+                let (s, vs) = &groups[j];
+                let c = pick_quiet(vs, &effective, announced.get(s))?;
+                Some((j, c))
+            });
+            if let Some((j, r)) = revoker {
+                range_end = j;
+                match notice_at(&r) {
+                    Some(t) => limit = t,
+                    None => {
+                        limit = DateTime::<Utc>::MIN_UTC;
+                        unrecorded = Some(r);
+                    }
+                }
+            }
+        }
+        let bound = effective.will.seq.saturating_add(MAX_SEQ_JUMP);
+        let next = groups[k + 1..].iter().find(|(s, _)| *s <= bound);
+        let last = next.is_none();
         let author_changed = !sig::same_key(&effective.will.author, &version.will.author);
         let changes = diff::diff(&effective.will, &version.will);
         let human_changed = human_of(&effective.text) != human_of(&version.text);
         if !author_changed && changes.is_empty() {
             // 実質の変更が無い版（例: 取り消しのための署名し直し）は、待たずに有効になる
-            effective = version.clone();
+            effective = version;
+            k += 1;
             continue;
         }
         let cooldown = effective.will.change_cooldown;
-        let noticed = notice_at(version);
+        let noticed = notice_at(&version);
         let pulses = cache
             .entry(effective.will.author.clone())
             .or_insert_with(|| pulses_for(&effective.will))
@@ -532,16 +598,15 @@ pub fn resolve(
             effective_at(ends, t, &pulses, effective.will.warn_after, author_changed)
         });
         // 途中の版は、次の版が現れた（通知された）時までに効いていれば有効。それ以外は、次の版に置き換えられた
-        let cutoff = if last {
-            now
-        } else {
-            chain.get(k + 1).and_then(notice_at).unwrap_or(now)
-        };
+        let cutoff = next
+            .and_then(|(_, vs)| vs.iter().filter_map(&notice_at).min())
+            .unwrap_or(now)
+        .min(limit);
         if at.is_some_and(|at| at <= cutoff) {
-            effective = version.clone();
-        } else if last {
+            effective = version;
+        } else if last && k >= range_end {
             pending = Some(Pending {
-                version: version.clone(),
+                version,
                 notice_at: noticed,
                 cooldown,
                 cooldown_ends,
@@ -551,12 +616,39 @@ pub fn resolve(
                 human_changed,
             });
         }
+        k += 1;
     }
+    for (seq, resolved) in conflicts {
+        anomalies.push(Anomaly::SameSeqDifferent { seq, resolved });
+    }
+    // 取り消した版が、実際に有効になっていれば記録の対象。そうでなければ記録は要らない
+    let unrecorded = unrecorded.filter(|r| r.digest == effective.digest);
 
     Ok(Resolved {
         effective,
         pending,
+        unrecorded,
         anomalies,
         tip_text,
     })
+}
+
+/// 取り消しになる版か。`effective` の author の鍵で署名され、実質の中身が同じ版（組の中に1つだけの時）。
+fn pick_quiet(
+    versions: &[Version],
+    effective: &Version,
+    _known: Option<&BTreeSet<&str>>,
+) -> Option<Version> {
+    let same: Vec<&Version> = versions
+        .iter()
+        .filter(|v| {
+            sig::same_key(&effective.will.author, &v.will.author)
+                && diff::diff(&effective.will, &v.will).is_empty()
+                && v.will.seq > effective.will.seq
+        })
+        .collect();
+    match same.as_slice() {
+        [only] if versions.len() == 1 => Some((*only).clone()),
+        _ => None,
+    }
 }

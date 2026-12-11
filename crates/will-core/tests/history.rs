@@ -547,8 +547,10 @@ fn the_largest_possible_seq_does_not_overflow() {
         vec![at(0)],
     )
     .unwrap();
-    assert_eq!(seq_of(&r), top);
+    // 離れすぎた seq は有効にならない（取り消しを封じられないため）。オーバーフローもしない
+    assert_eq!(seq_of(&r), 1);
     assert!(r.anomalies.contains(&Anomaly::Gap { from: 1, to: top }));
+    assert!(r.anomalies.contains(&Anomaly::SeqTooFar { seq: top, effective: 1 }));
 }
 
 // ---- 履歴の書き換え（force push）の検出 ----
@@ -866,4 +868,110 @@ fn a_huge_diff_is_cut_to_a_fixed_number_of_lines() {
     assert_eq!(d.changes.len(), will_core::diff::MAX_LINES);
     assert!(d.omitted > 0);
     assert!(d.lines().last().unwrap().contains("省略"));
+}
+
+// ---- 取り消し（レビュー指摘 M1・M2・S2） ----
+
+/// v1（本人 K1, seq 1）→ v2（攻撃者 K2, seq 2）→ v3（K1, seq 3, v1 と同じ中身 = 取り消し）。
+fn revocation_case() -> (Key, Key, [String; 3]) {
+    let k1 = Key::new();
+    let k2 = Key::new();
+    let v1 = Spec::new(&k1, 1).text();
+    let v2 = Spec::new(&k2, 2).text();
+    let v3 = Spec::new(&k1, 3).text();
+    (k1, k2, [v1, v2, v3])
+}
+
+#[test]
+fn a_revocation_survives_the_owners_next_ordinary_ping() {
+    let (k1, _k2, [v1, v2, v3]) = revocation_case();
+    let h = history(&[&v1, &v2, &v3]);
+    let n = [notice(&v2, 2, at(0)), notice(&v3, 3, at(DAY))];
+    // 取り消しの後、本人が day16 に通常の ping をしても、攻撃者の版は有効にならない
+    let pulses = vec![at(-DAY), at(16 * DAY)];
+    let r = run(&h, &n, at(16 * DAY), pulses).unwrap();
+    assert_eq!(seq_of(&r), 3);
+    assert_eq!(r.effective.will.author, k1.public, "有効なのは本人の鍵の版");
+    assert!(r.pending.is_none());
+}
+
+#[test]
+fn a_revocation_without_its_own_notice_still_wins_and_asks_to_be_recorded() {
+    let (_k1, _k2, [v1, v2, v3]) = revocation_case();
+    let h = history(&[&v1, &v2, &v3]);
+    // 取り消しの通知がまだ無い（見張りが動く前）
+    let n = [notice(&v2, 2, at(0))];
+    let pulses = vec![at(-DAY), at(16 * DAY)];
+    let r = run(&h, &n, at(16 * DAY), pulses).unwrap();
+    assert_eq!(seq_of(&r), 3);
+    assert_eq!(r.unrecorded.as_ref().map(|v| v.will.seq), Some(3));
+}
+
+#[test]
+fn a_version_that_took_effect_before_the_revocation_stays() {
+    let (_k1, _k2, [v1, v2, v3]) = revocation_case();
+    let h = history(&[&v1, &v2, &v3]);
+    // v2 は day14 に待ちが明け、day14 の脈で有効になった。取り消しの通知はそれより後（day20）
+    let n = [notice(&v2, 2, at(0)), notice(&v3, 3, at(20 * DAY))];
+    let pulses = vec![at(-DAY), at(15 * DAY)];
+    let r = run(&h, &n, at(21 * DAY), pulses).unwrap();
+    // v2（K2）が有効になった後の、旧い鍵の取り消しは通らない: v3 は鍵が戻る保留の版
+    assert_eq!(seq_of(&r), 2);
+    assert_eq!(r.pending.as_ref().map(|p| p.version.will.seq), Some(3));
+}
+
+#[test]
+fn a_huge_seq_cannot_lock_out_a_revocation() {
+    let k = Key::new();
+    let v1 = Spec::new(&k, 1).text();
+    let v2 = {
+        let mut s = Spec::new(&k, i64::MAX as u64);
+        s.grace = "3d";
+        s.text()
+    };
+    let h = history(&[&v1, &v2]);
+    let n = [notice(&v2, i64::MAX as u64, at(0))];
+    let r = run(&h, &n, at(20 * DAY), vec![at(DAY)]);
+    // 巨大な seq の版は有効にならず、警告になる
+    let r = r.unwrap();
+    assert_eq!(seq_of(&r), 1);
+    assert!(r.pending.is_none());
+    assert!(r
+        .anomalies
+        .iter()
+        .any(|a| matches!(a, Anomaly::SeqTooFar { .. })));
+}
+
+#[test]
+fn a_seq_within_the_allowed_distance_is_ordinary() {
+    let k = Key::new();
+    let v1 = Spec::new(&k, 1).text();
+    let v2 = {
+        let mut s = Spec::new(&k, 1 + will_core::history::MAX_SEQ_JUMP);
+        s.grace = "3d";
+        s.text()
+    };
+    let h = history(&[&v1, &v2]);
+    let r = run(&h, &[], at(0), vec![]).unwrap();
+    assert!(r.pending.is_some());
+}
+
+#[test]
+fn the_side_signed_by_the_old_key_wins_a_same_seq_conflict() {
+    let k1 = Key::new();
+    let k2 = Key::new();
+    let v1 = Spec::new(&k1, 1).text();
+    let a = {
+        let mut s = Spec::new(&k1, 2);
+        s.grace = "3d";
+        s.text()
+    };
+    let b = Spec::new(&k2, 2).text();
+    let h = history(&[&v1, &b, &a]);
+    let r = run(&h, &[], at(0), vec![]).unwrap();
+    assert_eq!(r.pending.as_ref().unwrap().version.will.author, k1.public);
+    assert!(r
+        .anomalies
+        .iter()
+        .any(|a| matches!(a, Anomaly::SameSeqDifferent { seq: 2, resolved: true })));
 }
