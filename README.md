@@ -118,6 +118,14 @@ $ will status --local-store /path/to/store
 
 0 = 正常、1 = その他の誤り、2 = `WILL` が解釈できない、3 = 署名が無効、4 = プラットフォームから読めない（不明）。
 
+## 調査メモ
+
+仕様を決めるための材料です（決定ではありません）。
+
+- [docs/research-prior-art.md](docs/research-prior-art.md): 似た仕組み（Google・Apple・GitHub・Bitwarden など）と、採る点・採らない点の比較
+- [docs/research-triggers.md](docs/research-triggers.md): 消される・失われる前に動ける機会（インフラごとの予告と、機械で受け取れるか）
+- [docs/research-abuse-and-legal.md](docs/research-abuse-and-legal.md): 悪用の経路と、法的な論点（相続・著作権・個人情報・DMCA など）
+
 ## 開発
 
 ```console
