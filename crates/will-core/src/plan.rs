@@ -342,6 +342,11 @@ fn publish_facts(facts: Option<&Facts>, flip: bool) -> String {
         ),
     }
     out.push_str(&format!("   注意: {SCAN_CAVEAT}。\n"));
+    if !flip {
+        out.push_str(
+            "   注意: 検査の対象は手元の作業ツリーで、公開される HEAD のコミットとは違います。作業ツリーで消した秘密が HEAD に残っていても見つかりません。公開前に、HEAD のコミットを別途検査してください。\n",
+        );
+    }
     out
 }
 
