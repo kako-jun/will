@@ -43,8 +43,8 @@ fn unknown_section_rejects_the_whole_will() {
         "[[rented]]",
         "[[stanch]]",
         "[family]",
-        "[ext]",
         "[conditions]",
+        "[change_cooldown]",
         "[pulse.extra]",
     ] {
         unreadable(
@@ -67,12 +67,15 @@ fn one_bad_item_rejects_all_items() {
 }
 
 #[test]
-fn only_preserve_is_an_action() {
+fn unknown_actions_and_known_actions_without_their_table_are_rejected() {
     let key = Key::new();
     for action in [
         "delete",
+        // 知っている行き先でも、必要な表（publish / relax / close）や欄（heirs ...）が無ければ拒む
         "publish",
         "relax",
+        "close",
+        "inherit",
         "transfer",
         "Preserve",
         "preserve ",

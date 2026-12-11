@@ -6,5 +6,6 @@
 pub mod eval;
 pub mod plan;
 pub mod pulse;
+pub mod secrets;
 pub mod sig;
 pub mod will;
