@@ -99,7 +99,9 @@ fn snapshot_shows_file_count_top_files_and_findings() {
     assert!(text.contains("src/file0.rs"));
     assert!(text.contains("ほか 204 個"), "{text}");
     assert!(
-        text.contains("gitleaks で最新の中身を検査）: 2 件"),
+        text.contains(
+            "gitleaks で手元の作業ツリー（コミット前のファイルを含みうる）を検査）: 2 件"
+        ),
         "{text}"
     );
     assert!(text.contains("config/dev3.env 3 行目（generic-api-key）"));

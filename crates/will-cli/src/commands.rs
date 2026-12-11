@@ -733,7 +733,6 @@ pub fn dry_run_with(
     // 手元の checkout は、対象が「いま開いているリポジトリ」の時だけ読む
     let evidence = Inspector {
         runner,
-        here: platform.repo_id(),
         cwd: std::env::current_dir().ok(),
     }
     .gather(&parsed);

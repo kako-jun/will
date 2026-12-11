@@ -313,7 +313,7 @@ fn publish_facts(facts: Option<&Facts>, flip: bool) -> String {
     let scope = if flip {
         "履歴全体"
     } else {
-        "最新の中身"
+        "手元の作業ツリー（コミット前のファイルを含みうる）"
     };
     match facts.map(|f| &f.scan) {
         Some(Scan::Done(findings)) => {
@@ -361,14 +361,14 @@ fn relax_facts(facts: Option<&Facts>) -> String {
     match facts.map(|f| &f.authors) {
         Some(Fetched::Got(a)) if a.others == 0 => {
             let mut out = String::from(
-                "   他の貢献者: 履歴からは見つかりませんでした（コミットのメールでの近似で、厳密ではありません）。\n",
+                "   他の貢献者: 履歴からは見つかりませんでした（コミットのメールでの近似で、厳密ではありません。committer や共著者の記載の無い人は数えていません）。\n",
             );
             out.push_str(&without_email(a.without_email));
             out
         }
         Some(Fetched::Got(a)) => {
             let mut out = format!(
-                "   他の貢献者 {} 人の書いた部分は、元のライセンスのままです。\n   （コミットのメールで数えた近似で、厳密ではありません。本人が複数のメールを使っていれば、その分多く数えます）\n",
+                "   他の貢献者 {} 人の書いた部分は、元のライセンスのままです。\n   （コミットの作者のメールと共著者の記載で数えた近似で、厳密ではありません。本人が複数のメールを使っていれば多く数え、コミットした人（committer）・メールの無い記載・履歴の書き換えで消えた作者は数えていません）\n",
                 a.others
             );
             out.push_str(&without_email(a.without_email));

@@ -109,6 +109,11 @@ impl Sandbox {
         assert!(status.success());
     }
 
+    fn init_repo(&self, origin: &str) {
+        self.git(&["init", "-q"]);
+        self.git(&["remote", "add", "origin", origin]);
+    }
+
     fn commit(&self, email: &str, file: &str) {
         fs::write(self.path("work").join(file), file).unwrap();
         self.git(&["add", file]);
@@ -143,7 +148,10 @@ impl Sandbox {
             std::env::var("PATH").unwrap()
         );
         let mut command = self.local(&["execute", "--dry-run"]);
-        command.env("PATH", path).env("FAKE", self.path("fake"));
+        command
+            .env("PATH", path)
+            .env("FAKE", self.path("fake"))
+            .env("GH_FAKE", self.path("fake"));
         command
     }
 
@@ -165,7 +173,7 @@ fn graph(s: &Sandbox) {
 #[test]
 fn every_destination_shows_facts_from_git_gh_and_gitleaks() {
     let s = Sandbox::new();
-    s.git(&["init", "-q"]);
+    s.init_repo("https://github.com/example/notes.git");
     s.commit("example@users.noreply.github.com", "one.txt");
     s.commit("alice@x.test", "two.txt");
     graph(&s);
@@ -181,7 +189,9 @@ fn every_destination_shows_facts_from_git_gh_and_gitleaks() {
         "{text}"
     );
     assert!(
-        text.contains("gitleaks で最新の中身を検査）: 1 件"),
+        text.contains(
+            "gitleaks で手元の作業ツリー（コミット前のファイルを含みうる）を検査）: 1 件"
+        ),
         "{text}"
     );
     assert!(text.contains("one.txt 1 行目（generic-api-key）"), "{text}");
@@ -191,10 +201,13 @@ fn every_destination_shows_facts_from_git_gh_and_gitleaks() {
         "{text}"
     );
     assert!(
-        text.contains("未検査（対象は、いま開いているリポジトリではありません）"),
+        text.contains("未検査（手元のリポジトリが対象と一致しません）"),
         "{text}"
     );
-    assert!(text.contains("他の貢献者の数: 未取得（対象は"), "{text}");
+    assert!(
+        text.contains("他の貢献者の数: 未取得（手元のリポジトリが対象と一致しません"),
+        "{text}"
+    );
     assert!(text.contains("秘密が無いことを意味しません"));
     assert!(
         text.contains("法的な遺言の代わりになりません")
@@ -205,17 +218,14 @@ fn every_destination_shows_facts_from_git_gh_and_gitleaks() {
 #[test]
 fn without_git_gh_and_gitleaks_everything_is_missing_or_unscanned() {
     let s = Sandbox::new();
-    s.git(&["init", "-q"]);
+    s.init_repo("https://github.com/example/notes.git");
     s.commit("alice@x.test", "one.txt");
     let mut command = s.local(&["execute", "--dry-run"]);
     // PATH に何も無い環境
     command.env("PATH", s.path("empty"));
     let text = s.stdout(command);
     assert!(text.contains("未取得（git が見つかりません）"), "{text}");
-    assert!(
-        text.contains("未検査（gitleaks が見つかりません）"),
-        "{text}"
-    );
+    assert!(text.contains("未検査（git が見つかりません）"), "{text}");
     assert!(
         text.contains("Actions の実行 未取得（gh が見つかりません）"),
         "{text}"
@@ -226,7 +236,7 @@ fn without_git_gh_and_gitleaks_everything_is_missing_or_unscanned() {
 #[test]
 fn an_unauthenticated_gh_and_a_failing_gitleaks_are_not_errors() {
     let s = Sandbox::new();
-    s.git(&["init", "-q"]);
+    s.init_repo("https://github.com/example/notes.git");
     s.commit("alice@x.test", "one.txt");
     // fake/graphql が無いと、偽の gh は HTTP 500 で失敗する
     s.script("gitleaks", "exit 1");
@@ -242,12 +252,14 @@ fn an_unauthenticated_gh_and_a_failing_gitleaks_are_not_errors() {
 #[test]
 fn a_clean_gitleaks_run_is_reported_with_the_caveat_not_as_safe() {
     let s = Sandbox::new();
-    s.git(&["init", "-q"]);
+    s.init_repo("https://github.com/example/notes.git");
     s.commit("alice@x.test", "one.txt");
     s.script("gitleaks", "exit 0");
     let text = s.stdout(s.dry_run());
     assert!(
-        text.contains("最新の中身を検査）: 見つかりませんでした"),
+        text.contains(
+            "手元の作業ツリー（コミット前のファイルを含みうる）を検査）: 見つかりませんでした"
+        ),
         "{text}"
     );
     assert!(text.contains("秘密が無いことを意味しません"));
@@ -257,7 +269,7 @@ fn a_clean_gitleaks_run_is_reported_with_the_caveat_not_as_safe() {
 #[test]
 fn nothing_is_written_by_the_dry_run() {
     let s = Sandbox::new();
-    s.git(&["init", "-q"]);
+    s.init_repo("https://github.com/example/notes.git");
     s.commit("alice@x.test", "one.txt");
     graph(&s);
     s.script("gitleaks", "exit 0");
@@ -272,4 +284,72 @@ fn nothing_is_written_by_the_dry_run() {
         "{calls}"
     );
     assert!(calls.contains("graphql"));
+}
+
+#[test]
+fn a_checkout_of_another_repository_gives_no_false_comfort() {
+    let s = Sandbox::new();
+    s.init_repo("git@github.com:someone/else.git");
+    s.commit("alice@x.test", "one.txt");
+    // gitleaks が「問題なし」を返す環境でも、別のリポジトリの検査結果を対象のものとして出さない
+    s.script("gitleaks", "exit 0");
+    let text = s.stdout(s.dry_run());
+    assert!(
+        text.contains("手元のリポジトリが対象と一致しません"),
+        "{text}"
+    );
+    assert!(!text.contains("見つかりませんでした"), "{text}");
+    assert!(!text.contains("one.txt"), "{text}");
+    assert!(!text.contains("検査済み"));
+}
+
+#[test]
+fn running_from_a_subdirectory_counts_the_whole_tree() {
+    let s = Sandbox::new();
+    s.init_repo("https://github.com/example/notes.git");
+    fs::create_dir(s.path("work/sub")).unwrap();
+    s.commit("alice@x.test", "one.txt");
+    fs::write(s.path("work/sub/inner.txt"), "i").unwrap();
+    s.git(&["add", "sub/inner.txt"]);
+    s.git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=c@c.test",
+        "commit",
+        "-q",
+        "-m",
+        "inner",
+    ]);
+    s.script("gitleaks", "exit 0");
+    let mut command = s.dry_run();
+    command.current_dir(s.path("work/sub"));
+    let text = s.stdout(command);
+    assert!(text.contains("最新の 2 個"), "{text}");
+}
+
+#[test]
+fn with_git_but_without_gitleaks_the_scan_is_unscanned() {
+    let s = Sandbox::new();
+    s.init_repo("https://github.com/example/notes.git");
+    s.commit("alice@x.test", "one.txt");
+    // git だけがある PATH
+    let only_git = s.path("onlygit");
+    fs::create_dir(&only_git).unwrap();
+    std::os::unix::fs::symlink(
+        String::from_utf8(Process::new("which").arg("git").output().unwrap().stdout)
+            .unwrap()
+            .trim(),
+        only_git.join("git"),
+    )
+    .unwrap();
+    let mut command = s.local(&["execute", "--dry-run"]);
+    command.env("PATH", &only_git);
+    let text = s.stdout(command);
+    assert!(text.contains("最新の 1 個"), "{text}");
+    assert!(
+        text.contains("未検査（gitleaks が見つかりません）"),
+        "{text}"
+    );
+    assert!(!text.contains("検査済み"));
 }

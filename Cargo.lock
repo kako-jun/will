@@ -1271,6 +1271,7 @@ dependencies = [
  "clap",
  "dirs",
  "getrandom",
+ "libc",
  "predicates",
  "serde",
  "serde_json",

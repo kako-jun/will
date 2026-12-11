@@ -1,6 +1,7 @@
 #!/bin/sh
 # 試験用の偽の gh。呼び出しを $FAKE/calls に残し、$FAKE のファイルを応答にする。
 # 実際の GitHub には触れない。
+FAKE="${GH_FAKE:-$FAKE}"
 printf '%s\n' "$*" >> "$FAKE/calls"
 reply() {
   if [ -f "$FAKE/$1" ]; then cat "$FAKE/$1"; else printf '%s\n' "HTTP 500" >&2; exit 1; fi
