@@ -981,3 +981,92 @@ fn the_side_signed_by_the_old_key_wins_a_same_seq_conflict() {
         }
     )));
 }
+
+// ---- 再レビューの指摘（M1'・S1'）----
+
+fn with_time(h: &mut RawHistory, index: usize, when: DateTime<Utc>) {
+    h.candidates[index].time = Some(when);
+}
+
+/// 取り消しを、同じ seq の囮・先に置いた囮と組み合わせた時も、本人側が取り消しとして認識される。
+#[test]
+fn decoys_at_the_same_or_later_seqs_do_not_hide_the_revocation() {
+    let (k1, k2, [v1, v2, v3]) = revocation_case();
+    // 囮: 攻撃者の鍵で署名した seq 3（v2 と同内容・別内容）、seq 4〜8
+    let decoy_same = Spec::new(&k2, 3).text();
+    let decoy_other = {
+        let mut s = Spec::new(&k2, 3);
+        s.grace = "5d";
+        s.text()
+    };
+    let later: Vec<String> = (4..=8).map(|n| Spec::new(&k2, n).text()).collect();
+    let pulses = vec![at(-DAY), at(16 * DAY)];
+    let n = [notice(&v2, 2, at(0))];
+    // 囮が取り消しの前・後
+    let mut orders: Vec<Vec<&str>> = vec![
+        vec![&v1, &v2, &decoy_same, &v3],
+        vec![&v1, &v2, &v3, &decoy_same],
+        vec![&v1, &v2, &decoy_other, &v3],
+        vec![&v1, &v2, &v3, &decoy_other],
+    ];
+    // 先に seq 4〜8 に囮を置かれ、本人は seq 3
+    let mut many: Vec<&str> = vec![&v1, &v2, &v3];
+    many.extend(later.iter().map(String::as_str));
+    orders.push(many);
+    for order in orders {
+        let r = run(&history(&order), &n, at(16 * DAY), pulses.clone()).unwrap();
+        assert_eq!(r.effective.will.author, k1.public, "{order:?}");
+        assert_eq!(r.effective.will.seq, 3);
+    }
+    // 通知の無い間に、取り消しとして記録を求める（囮があっても）
+    let r = run(
+        &history(&[&v1, &v2, &decoy_same, &v3]),
+        &n,
+        at(16 * DAY),
+        pulses.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        r.unrecorded.as_ref().map(|v| v.will.author.clone()),
+        Some(k1.public.clone())
+    );
+    // 取り消しが seq 4（seq 3 は囮に取られた）でも同じ
+    let r4 = Spec::new(&k1, 4).text();
+    let r = run(
+        &history(&[&v1, &v2, &decoy_same, &r4]),
+        &n,
+        at(16 * DAY),
+        pulses,
+    )
+    .unwrap();
+    assert_eq!(r.effective.will.author, k1.public);
+    assert_eq!(r.effective.will.seq, 4);
+}
+
+/// 取り消しの通知が、本人の通常の ping より後に記録されても、結果が反転しない
+/// （取り消しの commit の時刻が、ping より前なら）。
+#[test]
+fn a_late_recording_does_not_flip_the_result_when_the_commit_was_earlier() {
+    let (k1, _k2, [v1, v2, v3]) = revocation_case();
+    let mut h = history(&[&v1, &v2, &v3]);
+    with_time(&mut h, 2, at(15 * DAY));
+    let pulses = vec![at(-DAY), at(16 * DAY)];
+    // 通知は day17（ping の後）
+    let n = [notice(&v2, 2, at(0)), notice(&v3, 3, at(17 * DAY))];
+    let r = run(&h, &n, at(18 * DAY), pulses.clone()).unwrap();
+    assert_eq!(r.effective.will.author, k1.public);
+    // 通知が無い間と同じ結果（反転しない）
+    let r = run(&h, &n[..1], at(18 * DAY), pulses).unwrap();
+    assert_eq!(r.effective.will.author, k1.public);
+}
+
+/// commit の日時を未来に偽っても、取り消しの時刻は遅くならない（通知の時刻のほうが早ければそちら）。
+#[test]
+fn a_forged_later_commit_time_cannot_delay_a_revocation() {
+    let (k1, _k2, [v1, v2, v3]) = revocation_case();
+    let mut h = history(&[&v1, &v2, &v3]);
+    with_time(&mut h, 2, at(40 * DAY));
+    let n = [notice(&v2, 2, at(0)), notice(&v3, 3, at(DAY))];
+    let r = run(&h, &n, at(30 * DAY), vec![at(-DAY), at(16 * DAY)]).unwrap();
+    assert_eq!(r.effective.will.author, k1.public);
+}

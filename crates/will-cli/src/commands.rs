@@ -385,6 +385,9 @@ pub fn ping(
     Ok(())
 }
 
+/// 作成の後に編集された通知がこれを超えたら、通知の開き直しを続けず、不明にする（連投を避ける）。
+const MAX_EDITED_NOTICES: usize = 3;
+
 /// 履歴・通知・脈から決めた、いまの WILL。
 struct Current {
     resolved: Resolved,
@@ -412,6 +415,12 @@ fn current(
     let repo = platform.repo_id();
     // 作成の後に編集された通知は、待ちの起点にも書き換えの検出にも数えない
     let (notices, edited): (Vec<_>, Vec<_>) = notices.into_iter().partition(|n| !n.edited);
+    if edited.len() > MAX_EDITED_NOTICES {
+        return Err(CliError::History(format!(
+            "編集された変更の通知の Issue が {} 件あります（{MAX_EDITED_NOTICES} 件まで）。通知を書き換えて待ちの起点をずらそうとしている疑いがあるため、これ以上は通知を開かず、不明として扱い、何も実行しません。リポジトリの書き込み権限と、Issue の編集履歴を確かめてください",
+            edited.len()
+        )));
+    }
     let known: Vec<_> = notices.iter().map(|n| n.notice.clone()).collect();
     let mut resolved = history::resolve(&history, &known, now, allow_short, &|w| {
         pulse::check(&comments, &w.author, &repo).accepted

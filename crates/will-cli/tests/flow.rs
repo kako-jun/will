@@ -136,10 +136,16 @@ case "$*" in
     printf '%s\n' '{"number":1,"title":"will: pulse","author_association":"OWNER"}' > "$FAKE/issue"
     cat "$FAKE/issue" ;;
   *"lastEditedAt"*)
-    # 通知の Issue の編集の記録。$FAKE/edited-<番号> があれば編集済み
-    n=$(printf '%s\n' "$*" | sed 's/.*number=\([0-9]*\).*/\1/')
-    if [ -f "$FAKE/edited-$n" ]; then e='"2020-01-01T00:00:00Z"'; else e=null; fi
-    printf '%s\n' "{\"data\":{\"repository\":{\"issue\":{\"lastEditedAt\":$e,\"includesCreatedEdit\":false,\"userContentEdits\":{\"totalCount\":0},\"timelineItems\":{\"totalCount\":0}}}}}" ;;
+    # 通知の Issue の編集の記録（まとめて問い合わせる）。$FAKE/edited-<番号> があれば編集済み
+    out=""
+    i=0
+    for arg in "$@"; do
+      case "$arg" in n[0-9]*=*) num=${arg#*=}
+        if [ -f "$FAKE/edited-$num" ]; then e='"2020-01-01T00:00:00Z"'; else e=null; fi
+        out="$out\"i$i\":{\"number\":$num,\"lastEditedAt\":$e,\"includesCreatedEdit\":false,\"userContentEdits\":{\"totalCount\":0},\"timelineItems\":{\"totalCount\":0}},"
+        i=$((i+1)) ;; esac
+    done
+    printf '%s\n' "{\"data\":{\"repository\":{${out%,}}}}" ;;
   *"commits?path=WILL"*)
     if [ -f "$FAKE/../work/WILL" ]; then printf '%s\n' '[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2020-01-01T00:00:00Z"}}}]'; else printf '%s\n' '[]'; fi ;;
   *"issues?state=all"*)

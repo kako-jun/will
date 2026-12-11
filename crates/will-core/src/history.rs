@@ -537,6 +537,11 @@ pub fn resolve(
             break v;
         }
     };
+    let commit_times: BTreeMap<&str, DateTime<Utc>> = history
+        .candidates
+        .iter()
+        .filter_map(|c| c.time.map(|t| (c.commit.as_str(), t)))
+        .collect();
     let mut cache: BTreeMap<String, Vec<DateTime<Utc>>> = BTreeMap::new();
     let mut pending = None;
     let mut unrecorded: Option<Version> = None;
@@ -571,8 +576,11 @@ pub fn resolve(
             });
             if let Some((j, r)) = revoker {
                 range_end = j;
+                // 取り消しの時刻の上限: 通知の時刻と、commit の日時の早いほう。commit の日時は偽れるが、
+                // 偽って動かせるのは「取り消しをより早く見せる」方向だけで、攻撃者の得にならない
+                let committed = commit_times.get(r.commit.as_str()).copied();
                 match notice_at(&r) {
-                    Some(t) => limit = t,
+                    Some(t) => limit = committed.map_or(t, |c| c.min(t)),
                     None => {
                         limit = DateTime::<Utc>::MIN_UTC;
                         unrecorded = Some(r);
@@ -638,22 +646,32 @@ pub fn resolve(
     })
 }
 
-/// 取り消しになる版か。`effective` の author の鍵で署名され、実質の中身が同じ版（組の中に1つだけの時）。
+/// 取り消しになる版か。まず、いま有効な版の author の鍵で署名された版だけに絞り（囮の版が同じ seq に
+/// 並んでいても、組の大きさは条件にしない）、その中で、より大きい seq・実質の中身が同じ版を探す。
+/// 本人側の版が2つ以上あれば、見張りの通知の指紋で1つに決める（決まらなければ取り消しとしない）。
 fn pick_quiet(
     versions: &[Version],
     effective: &Version,
-    _known: Option<&BTreeSet<&str>>,
+    known: Option<&BTreeSet<&str>>,
 ) -> Option<Version> {
-    let same: Vec<&Version> = versions
+    let own: Vec<&Version> = versions
         .iter()
-        .filter(|v| {
-            sig::same_key(&effective.will.author, &v.will.author)
-                && diff::diff(&effective.will, &v.will).is_empty()
-                && v.will.seq > effective.will.seq
-        })
+        .filter(|v| sig::same_key(&effective.will.author, &v.will.author))
         .collect();
-    match same.as_slice() {
-        [only] if versions.len() == 1 => Some((*only).clone()),
-        _ => None,
-    }
+    let chosen = match own.as_slice() {
+        [only] => *only,
+        [] => return None,
+        many => {
+            let matching: Vec<&&Version> = many
+                .iter()
+                .filter(|v| known.is_some_and(|k| k.contains(v.digest.as_str())))
+                .collect();
+            match matching.as_slice() {
+                [only] => **only,
+                _ => return None,
+            }
+        }
+    };
+    (chosen.will.seq > effective.will.seq && diff::diff(&effective.will, &chosen.will).is_empty())
+        .then(|| chosen.clone())
 }

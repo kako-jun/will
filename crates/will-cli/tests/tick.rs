@@ -64,10 +64,16 @@ case "$*" in
       printf '%s\n' "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1
     fi ;;
   *"lastEditedAt"*)
-    # 通知の Issue の編集の記録。$FAKE/edited-<番号> があれば編集済み
-    n=$(printf '%s\n' "$*" | sed 's/.*number=\([0-9]*\).*/\1/')
-    if [ -f "$FAKE/edited-$n" ]; then e='"2020-01-01T00:00:00Z"'; else e=null; fi
-    printf '%s\n' "{\"data\":{\"repository\":{\"issue\":{\"lastEditedAt\":$e,\"includesCreatedEdit\":false,\"userContentEdits\":{\"totalCount\":0},\"timelineItems\":{\"totalCount\":0}}}}}" ;;
+    # 通知の Issue の編集の記録（まとめて問い合わせる）。$FAKE/edited-<番号> があれば編集済み
+    out=""
+    i=0
+    for arg in "$@"; do
+      case "$arg" in n[0-9]*=*) num=${arg#*=}
+        if [ -f "$FAKE/edited-$num" ]; then e='"2020-01-01T00:00:00Z"'; else e=null; fi
+        out="$out\"i$i\":{\"number\":$num,\"lastEditedAt\":$e,\"includesCreatedEdit\":false,\"userContentEdits\":{\"totalCount\":0},\"timelineItems\":{\"totalCount\":0}},"
+        i=$((i+1)) ;; esac
+    done
+    printf '%s\n' "{\"data\":{\"repository\":{${out%,}}}}" ;;
   *"commits?path=WILL"*)
     if [ -f "$FAKE/commits" ]; then cat "$FAKE/commits"
     elif [ -f "$FAKE/WILL" ]; then printf '%s\n' '[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2020-01-01T00:00:00Z"}}}]'
@@ -1394,4 +1400,27 @@ fn another_bots_or_an_insiders_notice_is_not_the_watchers_so_it_does_not_suppres
         .filter(|i| i["user"]["login"] == BOT)
         .collect();
     assert_eq!(ours.len(), 1);
+}
+
+#[test]
+fn a_notice_that_keeps_being_edited_stops_after_a_few_and_becomes_unknown() {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    s.version(V1, 1, "30d");
+    s.version(V2, 2, "3d");
+    s.github_history(&[V2, V1]);
+    for _ in 0..4 {
+        s.actions(&["tick"]).assert().success();
+        for notice in s.change_notices() {
+            let n = notice["number"].as_u64().unwrap();
+            fs::write(s.path(&format!("fake/edited-{n}")), "").unwrap();
+        }
+    }
+    assert_eq!(s.change_notices().len(), 4);
+    let before = s.writes().len();
+    s.actions(&["tick"])
+        .assert()
+        .code(5)
+        .stdout(contains("状態: 不明"));
+    assert_eq!(s.writes().len(), before, "もう通知を開かない");
 }
