@@ -259,6 +259,11 @@ impl Pending {
     }
 }
 
+/// 署名つきの本文から、人向けの文を取り出す。
+fn human_of(text: &str) -> Option<&str> {
+    sig::split(text).and_then(|(signed, _)| will::human_text(signed))
+}
+
 fn time(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%d %H:%M:%S UTC").to_string()
 }
@@ -503,8 +508,7 @@ pub fn resolve(
         let last = k + 1 == chain.len();
         let author_changed = !sig::same_key(&effective.will.author, &version.will.author);
         let changes = diff::diff(&effective.will, &version.will);
-        let human_changed =
-            will::human_text(&effective.text) != will::human_text(&version.text);
+        let human_changed = human_of(&effective.text) != human_of(&version.text);
         if !author_changed && changes.is_empty() {
             // 実質の変更が無い版（例: 取り消しのための署名し直し）は、待たずに有効になる
             effective = version.clone();
