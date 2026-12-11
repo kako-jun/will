@@ -550,7 +550,10 @@ fn the_largest_possible_seq_does_not_overflow() {
     // 離れすぎた seq は有効にならない（取り消しを封じられないため）。オーバーフローもしない
     assert_eq!(seq_of(&r), 1);
     assert!(r.anomalies.contains(&Anomaly::Gap { from: 1, to: top }));
-    assert!(r.anomalies.contains(&Anomaly::SeqTooFar { seq: top, effective: 1 }));
+    assert!(r.anomalies.contains(&Anomaly::SeqTooFar {
+        seq: top,
+        effective: 1
+    }));
 }
 
 // ---- 履歴の書き換え（force push）の検出 ----
@@ -970,8 +973,11 @@ fn the_side_signed_by_the_old_key_wins_a_same_seq_conflict() {
     let h = history(&[&v1, &b, &a]);
     let r = run(&h, &[], at(0), vec![]).unwrap();
     assert_eq!(r.pending.as_ref().unwrap().version.will.author, k1.public);
-    assert!(r
-        .anomalies
-        .iter()
-        .any(|a| matches!(a, Anomaly::SameSeqDifferent { seq: 2, resolved: true })));
+    assert!(r.anomalies.iter().any(|a| matches!(
+        a,
+        Anomaly::SameSeqDifferent {
+            seq: 2,
+            resolved: true
+        }
+    )));
 }

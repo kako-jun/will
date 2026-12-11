@@ -264,7 +264,7 @@ impl Pending {
             );
         }
         lines.push(
-            "取り消すには、旧い内容のまま seq を上げて署名し直し、push してください（旧い鍵を持つ本人だけができます）".into(),
+            "取り消すには、旧い内容のまま seq を上げて署名し直し、push してください（旧い鍵を持つ本人だけができます。この版が有効になる前にだけ効きます）".into(),
         );
         lines
     }
@@ -606,7 +606,7 @@ pub fn resolve(
         let cutoff = next
             .and_then(|(_, vs)| vs.iter().filter_map(&notice_at).min())
             .unwrap_or(now)
-        .min(limit);
+            .min(limit);
         if at.is_some_and(|at| at <= cutoff) {
             effective = version;
         } else if last && k >= range_end {

@@ -417,9 +417,11 @@ fn current(
         pulse::check(&comments, &w.author, &repo).accepted
     })
     .map_err(blocked)?;
-    resolved
-        .anomalies
-        .extend(edited.iter().map(|n| history::Anomaly::NoticeEdited { number: n.number }));
+    resolved.anomalies.extend(
+        edited
+            .iter()
+            .map(|n| history::Anomaly::NoticeEdited { number: n.number }),
+    );
     Ok(Current {
         resolved,
         notices,
@@ -779,7 +781,8 @@ fn change_body(platform: &dyn Platform, judged: &Judged, pending: &Pending) -> S
         "@{owner}\n\nwill の見張り（試作）からの通知です。`WILL` の新しい版（seq {seq}）が見つかりました。\n\n\
          - 新しい版は、この Issue を開いた時刻（サーバーの記録）から、**旧い版の** `change_cooldown`（{cooldown}）が過ぎるまで効きません。その間は旧い版で判定します\n\
          - 心当たりが無ければ、リポジトリへの push 権限と署名の鍵を確かめ、旧い内容のまま seq を上げて署名し直して push してください\n\
-         - この Issue を閉じても、待ちは短くなりません\n\n\
+         - この Issue を閉じても、待ちは短くなりません\n\
+         - 取り消しは、この版が有効になる前にだけ効きます。有効になった後は、旧い鍵の取り消しは通りません\n\n\
          予行だけです。何も消さず、誰にも渡さず、何も公開しません。\n\n{code}",
         owner = platform.owner(),
         seq = pending.version.will.seq,
