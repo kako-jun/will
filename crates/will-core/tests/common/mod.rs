@@ -90,3 +90,8 @@ action = "preserve"
 pub fn signed(key: &Key, body: &str) -> String {
     format!("{body}{}", key.sign("will-file", body))
 }
+
+/// `document` の機械向けの記述の末尾に `extra`（節や行）を足したもの。
+pub fn with_extra(author: &str, extra: &str) -> String {
+    document(author).replacen("```\n", &format!("\n{extra}\n```\n"), 1)
+}

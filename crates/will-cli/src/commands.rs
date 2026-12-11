@@ -6,6 +6,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use will_core::eval::{evaluate, is_current_warning, State, Warned};
 use will_core::plan::Plan;
 use will_core::pulse::{self, Checked};
+use will_core::secrets::{self, Severity};
 use will_core::sig;
 use will_core::will::{self, Action, Will};
 
@@ -98,16 +99,13 @@ fn replace(path: &Path, content: &str, permissions: std::fs::Permissions) -> Res
 }
 
 fn template(author: &str, repo: &str) -> String {
+    let human = "# WILL\n\nこのリポジトリの作者は、更新を続けられなくなったときの扱いをここに書いておきます。\n\n- このリポジトリは消さずに、読めるまま残してください。\n\n";
+    let digest = will::human_digest(human);
     format!(
-        r#"# WILL
-
-このリポジトリの作者は、更新を続けられなくなったときの扱いをここに書いておきます。
-
-- このリポジトリは消さずに、読めるまま残してください。
-
-```will
+        r#"{human}```will
 format = "will/0"
 seq = 1                # 書き換えるたびに増やす
+human_digest = "{digest}"   # 上の人向けの文の指紋。文だけ直して機械向けを見直していないと、読む側が検出する
 author = "{author}"
 
 [pulse]
@@ -190,6 +188,8 @@ pub fn sign(key: Option<PathBuf>, allow_short: bool) -> Result<(), CliError> {
     }
     let parsed = will::parse_unsigned_with(&body, allow_short)?;
 
+    refuse_secrets(&body, &parsed)?;
+
     let key = keys::resolve(key)?;
     let public = keys::public_key(&key)?;
     let same_key = sig::parse_ed25519(&public).map(|k| k.key_data().clone())
@@ -206,20 +206,120 @@ pub fn sign(key: Option<PathBuf>, allow_short: bool) -> Result<(), CliError> {
     will::load_with(&signed, allow_short)?;
     replace(&path, &signed, metadata.permissions())?;
 
-    say!("WILL を読みました: 持ち物 {} 件", parsed.owned.len());
+    say!(
+        "WILL を読みました: 持ち物 {} 件、借り物 {} 件、止血 {} 件",
+        parsed.owned.len(),
+        parsed.rented.len(),
+        parsed.stanch.len()
+    );
     for item in &parsed.owned {
-        let action = match item.action {
-            Action::Preserve => "保存（preserve）",
+        say!(
+            "  {}: {} → {}",
+            item.id,
+            item.target,
+            action_label(&item.action)
+        );
+    }
+    for item in &parsed.rented {
+        say!(
+            "  {}: {}（{}）→ {}",
+            item.id,
+            item.target,
+            item.provider,
+            action_label(&item.action)
+        );
+    }
+    for (name, fields) in &parsed.ignored_extension_fields {
+        let fields = if fields.is_empty() {
+            "欄なし".to_string()
+        } else {
+            fields.join(", ")
         };
-        say!("  {}: {} → {action}", item.id, item.target);
+        say!("  拡張 {name} は、この版が知らないので無視します（critical = false）。欄: {fields}");
+    }
+    if !parsed.ignored_extensions.is_empty() {
+        say!("注意: 拡張の本文は読まれません。秘密らしい文字列の検査は、復号した値に対しても行いますが、検査しきれません（分割・言い換え・名前などは見逃します）。家族や子供の名前などの個人情報を書いていないか、目で確かめてください。");
+    }
+    let today = chrono::Utc::now().date_naive();
+    for item in &parsed.owned {
+        if let Action::Relax(relax) = &item.action {
+            if relax.not_later_than.is_some_and(|d| d < today) {
+                say!(
+                    "警告: {} の not_later_than（{}）は過去の日付です。発動を待たず、すでに許諾が効いている書き方になります（意図したものか確かめてください）。",
+                    item.id,
+                    relax.not_later_than.unwrap()
+                );
+            }
+        }
     }
     say!("署名しました（seq {}）。", parsed.seq);
     if parsed.short {
         say!("注意: {SHORT_NOTICE}。ping・status・tick にも --allow-short が要ります。本番には使わないでください。");
     }
     say!("次: git commit / push。既定ブランチに載った WILL が使われます。");
-    say!("注意: この版は WILL の中の秘密らしい文字列を検査しません。公開リポでは目で確かめてください。");
+    say!("注意: 人向けの文に、家族や子供の名前・年齢・学校などを書いていないか、目で確かめてください（機械では見分けられません）。");
+    if parsed.human_digest.is_none() {
+        say!(
+            "ヒント: human_digest = \"{}\" を機械向けの記述に書くと、人向けの文だけを直したときに検出できます。",
+            will::human_digest(will::human_text(&body).unwrap_or_default())
+        );
+    }
     Ok(())
+}
+
+/// 署名の前に、秘密らしい文字列を探す。既知の形は署名を断り、乱数らしいだけのものは警告に留める。
+fn refuse_secrets(body: &str, parsed: &Will) -> Result<(), CliError> {
+    let findings = secrets::scan(body);
+    for f in findings.iter().filter(|f| f.severity == Severity::Weak) {
+        say!(
+            "警告: {} 行目に{}があります。秘密でなければ、このまま署名できます。",
+            f.line,
+            f.what
+        );
+    }
+    let strong: Vec<String> = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Strong)
+        .map(|f| format!("{} 行目: {}", f.line, f.what))
+        .collect();
+    // 拡張の本文は読まれないので、復号した値にも検査をかける（それでも検査しきれない）
+    let mut strong = strong;
+    // author の鍵コメントも、TOML を復号した値で見る（\u005f などのエスケープで書かれた秘密を見逃さない）
+    for found in secrets::scan_author_comment(&parsed.author) {
+        let text = format!("author の鍵コメント: {}", found.what);
+        if found.severity == Severity::Strong {
+            strong.push(text);
+        } else {
+            say!("警告: {text}があります。秘密でなければ、このまま署名できます。");
+        }
+    }
+    for (name, values) in &parsed.ignored_extension_values {
+        for found in values.iter().flat_map(|v| secrets::scan_value(v)) {
+            let text = format!("拡張 {name} の値: {}", found.what);
+            if found.severity == Severity::Strong {
+                strong.push(text);
+            } else {
+                say!("警告: {text}があります。秘密でなければ、このまま署名できます。");
+            }
+        }
+    }
+    if strong.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::Other(format!(
+        "秘密らしい文字列があるため、署名しません（公開される WILL に、トークン・鍵・メールアドレスは書きません）。\n  {}\n  書き換えて、もう一度 will sign を実行してください。クローン URL は https://github.com/<owner>/<repo> の形にし、連絡先は連絡できる場所の URL にしてください。",
+        strong.join("\n  ")
+    )))
+}
+
+fn action_label(action: &Action) -> &'static str {
+    match action {
+        Action::Preserve => "保存（preserve）",
+        Action::Inherit(_) => "継ぐ（inherit）",
+        Action::Publish(_) => "公開（publish）",
+        Action::Relax(_) => "緩める（relax）",
+        Action::Close(_) => "畳む（close）",
+    }
 }
 
 pub fn ping(
