@@ -82,10 +82,7 @@ fn burdens(list: &[Burden]) -> String {
     if list.is_empty() {
         "なし".into()
     } else {
-        list.iter()
-            .map(|b| b.name())
-            .collect::<Vec<_>>()
-            .join(", ")
+        list.iter().map(|b| b.name()).collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -121,7 +118,12 @@ fn action_fields(action: &Action, fields: &mut Fields) {
             fields.push(("許諾するライセンス", r.license.clone()));
             fields.push((
                 "フォーク歓迎の告知",
-                if r.fork_welcome_notice { "あり" } else { "なし" }.into(),
+                if r.fork_welcome_notice {
+                    "あり"
+                } else {
+                    "なし"
+                }
+                .into(),
             ));
             fields.push((
                 "許諾の期限",
@@ -141,7 +143,12 @@ fn entries(will: &Will) -> BTreeMap<String, Entry> {
         fields.push(("負担", burdens(&o.burdens)));
         fields.push((
             "遺族へのお願い",
-            if o.requests_support { "あり" } else { "なし" }.into(),
+            if o.requests_support {
+                "あり"
+            } else {
+                "なし"
+            }
+            .into(),
         ));
         map.insert(
             o.id.clone(),
@@ -161,7 +168,12 @@ fn entries(will: &Will) -> BTreeMap<String, Entry> {
         fields.push(("負担", burdens(&r.burdens)));
         fields.push((
             "遺族へのお願い",
-            if r.requests_support { "あり" } else { "なし" }.into(),
+            if r.requests_support {
+                "あり"
+            } else {
+                "なし"
+            }
+            .into(),
         ));
         map.insert(
             r.id.clone(),
@@ -213,7 +225,11 @@ pub fn diff(old: &Will, new: &Will) -> Diff {
         ));
     }
     for (label, a, b) in [
-        ("警告までの期間（warn_after）", old.warn_after, new.warn_after),
+        (
+            "警告までの期間（warn_after）",
+            old.warn_after,
+            new.warn_after,
+        ),
         ("警告から発動までの猶予（grace）", old.grace, new.grace),
         (
             "WILL の書き換えの待ち（change_cooldown）",
@@ -286,7 +302,11 @@ pub fn diff(old: &Will, new: &Will) -> Diff {
                 v.iter().map(|s| safe(s)).collect::<Vec<_>>().join(" → ")
             }
         };
-        lines.push(format!("止血（書いた順が実行の順）: {} → {}", show(&sa), show(&sb)));
+        lines.push(format!(
+            "止血（書いた順が実行の順）: {} → {}",
+            show(&sa),
+            show(&sb)
+        ));
     }
 
     let (fa, fb) = (family_text(old), family_text(new));
@@ -311,7 +331,10 @@ pub fn diff(old: &Will, new: &Will) -> Diff {
                 .map(|(_, v)| v.clone())
         };
         if find(old) != find(new) {
-            lines.push(format!("拡張 {} の中身が変わりました（中身は表示しません）", safe(n)));
+            lines.push(format!(
+                "拡張 {} の中身が変わりました（中身は表示しません）",
+                safe(n)
+            ));
         }
     }
 

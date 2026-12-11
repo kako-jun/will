@@ -5,8 +5,8 @@
 
 pub mod diff;
 pub mod eval;
-pub mod history;
 pub mod facts;
+pub mod history;
 pub mod plan;
 pub mod pulse;
 pub mod secrets;

@@ -820,8 +820,11 @@ fn act_changes(
     }
     if let Some(pending) = opening {
         let body = change_body(platform, judged, pending);
-        let notice =
-            platform.open_change_notice(pending.version.will.seq, &pending.version.digest, &body)?;
+        let notice = platform.open_change_notice(
+            pending.version.will.seq,
+            &pending.version.digest,
+            &body,
+        )?;
         lines.push_str(&format!(
             "  WILL の新しい版（seq {}）の通知を Issue #{} に開きました。待ちは {} から {} です\n",
             pending.version.will.seq,

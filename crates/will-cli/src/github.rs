@@ -290,9 +290,10 @@ impl Platform for GitHub {
                 "repos/{}/commits?path=WILL&per_page=100&page={page}",
                 self.repo
             );
-            let items: Vec<CommitItem> =
-                serde_json::from_slice(&gh(&["api", &url], None).map_err(|e| self.explain_missing_will(e))?)
-                    .map_err(unreadable)?;
+            let items: Vec<CommitItem> = serde_json::from_slice(
+                &gh(&["api", &url], None).map_err(|e| self.explain_missing_will(e))?,
+            )
+            .map_err(unreadable)?;
             let full = items.len() == 100;
             for item in items {
                 if !valid_commit(&item.sha) {
@@ -647,7 +648,8 @@ fn gh_bounded(args: &[&str], max: usize) -> Result<Option<Vec<u8>>, CliError> {
     if data.len() > max {
         let _ = child.kill();
         let _ = child.wait();
-        let _ = reader.join();
+        // 標準エラーを読むスレッドは待たない（子の子が管を握っていても、ここで止まらない）
+        drop(reader);
         return Ok(None);
     }
     read.map_err(fail)?;

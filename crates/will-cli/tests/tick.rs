@@ -64,14 +64,20 @@ case "$*" in
       printf '%s\n' "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1
     fi ;;
   *"commits?path=WILL"*)
-    if [ -f "$FAKE/WILL" ]; then printf '%s\n' '[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2020-01-01T00:00:00Z"}}}]'; else printf '%s\n' '[]'; fi ;;
+    if [ -f "$FAKE/commits" ]; then cat "$FAKE/commits"
+    elif [ -f "$FAKE/WILL" ]; then printf '%s\n' '[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2020-01-01T00:00:00Z"}}}]'
+    else printf '%s\n' '[]'; fi ;;
   *"issues?state=all"*) cat "$FAKE/issues" ;;
   *"issues?state=open"*) jq 'map(select(.state == "open"))' "$FAKE/issues" ;;
   *"/comments?"*)
     n=$(number "$3")
     if [ -f "$FAKE/comments-$n" ]; then cat "$FAKE/comments-$n"; else printf '%s\n' '[]'; fi ;;
   *"contents/WILL"*)
-    if [ -f "$FAKE/WILL" ]; then cat "$FAKE/WILL"; else printf '%s\n' "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
+    for last; do :; done
+    sha=$(printf '%s' "$last" | sed 's/.*ref=//')
+    if [ -f "$FAKE/WILL-$sha" ]; then cat "$FAKE/WILL-$sha"
+    elif [ -f "$FAKE/WILL" ]; then cat "$FAKE/WILL"
+    else printf '%s\n' "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
   "api repos/example/notes")
     if [ -n "$NO_REPO" ]; then printf '%s\n' "gh: Not Found (HTTP 404)" >&2; exit 1; fi
     printf '%s\n' '{"permissions":{"push":true}}' ;;
@@ -1181,4 +1187,169 @@ fn the_last_step_with_the_real_binary_never_writes_for_any_as_of_input() {
         assert_eq!(status.code(), Some(code), "{value:?}");
     }
     assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+// ---- WILL の書き換え: 見張りが通知を1件だけ開き、古くなれば閉じる ----
+
+const V1: &str = "1111111111111111111111111111111111111111";
+const V2: &str = "2222222222222222222222222222222222222222";
+const V3: &str = "3333333333333333333333333333333333333333";
+
+impl Sandbox {
+    /// 偽の GitHub の履歴を、新しい順の commit にする。中身は `fake/WILL-<sha>`。
+    fn github_history(&self, shas: &[&str]) {
+        let list: Vec<Value> = shas
+            .iter()
+            .map(|sha| json!({"sha": sha, "commit": {"committer": {"date": "2020-01-01T00:00:00Z"}}}))
+            .collect();
+        self.write_json("fake/commits", &Value::Array(list));
+    }
+
+    /// `work/WILL` の seq と猶予を書き換えて署名し、`fake/WILL-<sha>` に置く。
+    fn version(&self, sha: &str, seq: u64, grace: &str) {
+        let path = self.path("work/WILL");
+        let text = fs::read_to_string(&path).unwrap();
+        let text = regex_free_replace(&text, "seq = ", seq);
+        let text = text.replace("grace = \"30d\"", &format!("grace = \"{grace}\""));
+        let text = text.replace("grace = \"3d\"", &format!("grace = \"{grace}\""));
+        fs::write(&path, text).unwrap();
+        self.sign(&[]);
+        fs::copy(
+            self.path("fake/WILL"),
+            self.path(&format!("fake/WILL-{sha}")),
+        )
+        .unwrap();
+    }
+
+    fn change_notices(&self) -> Vec<Value> {
+        self.read_json("fake/issues")
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["title"].as_str().unwrap().starts_with("will: change"))
+            .cloned()
+            .collect()
+    }
+}
+
+/// `seq = <数字>` の行の数字を置き換える。
+fn regex_free_replace(text: &str, key: &str, value: u64) -> String {
+    text.lines()
+        .map(|line| {
+            let number = line
+                .strip_prefix(key)
+                .map_or("", |rest| rest.split('#').next().unwrap_or(""));
+            if number.trim().parse::<u64>().is_ok() {
+                format!("{key}{value}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+#[test]
+fn the_watcher_opens_one_change_notice_and_closes_it_when_it_goes_stale() {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    s.version(V1, 1, "30d");
+    s.version(V2, 2, "3d");
+    s.github_history(&[V2, V1]);
+
+    s.actions(&["tick"])
+        .assert()
+        .success()
+        .stdout(contains("の通知を Issue #"));
+    s.actions(&["tick"]).assert().success();
+    let notices = s.change_notices();
+    assert_eq!(notices.len(), 1, "2回目は増やさない: {}", s.calls());
+    let notice = &notices[0];
+    assert_eq!(notice["user"]["login"], BOT);
+    assert_eq!(notice["title"], "will: change seq 2");
+    let body = notice["body"].as_str().unwrap();
+    assert!(
+        body.starts_with("<!-- will:change/0 seq=2 digest=sha256:"),
+        "{body}"
+    );
+    assert!(
+        body.contains("警告から発動までの猶予（grace）: 30日 → 3日"),
+        "{body}"
+    );
+    assert!(body.contains("@example"));
+    // 書き込んだのは、Issue の作成だけ（通知の分）。コメントも別の Issue も増えない
+    let change_posts = s
+        .writes()
+        .iter()
+        .filter(|w| w.contains("--method POST") && w.ends_with("/issues --input -"))
+        .count();
+    assert!(change_posts >= 1);
+
+    // 本人が seq 3 で旧い内容に署名し直した（取り消し）。通知は古くなり、見張りが閉じる
+    s.version(V3, 3, "30d");
+    s.github_history(&[V3, V2, V1]);
+    s.actions(&["tick"])
+        .assert()
+        .success()
+        .stdout(contains("変更の通知の Issue #"))
+        .stdout(contains("を閉じました"));
+    let notices = s.change_notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["state"], "closed");
+}
+
+#[test]
+fn a_laptop_or_as_of_run_never_opens_a_change_notice() {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    s.version(V1, 1, "30d");
+    s.version(V2, 2, "3d");
+    s.github_history(&[V2, V1]);
+    s.laptop(&["tick"])
+        .assert()
+        .success()
+        .stdout(contains("保留中"));
+    s.actions(&["tick", "--as-of", "2026-06-01T00:00:00Z"])
+        .assert()
+        .success();
+    assert!(s.change_notices().is_empty());
+    assert!(s.writes().is_empty(), "{}", s.calls());
+}
+
+#[test]
+fn another_bots_or_an_insiders_notice_is_not_the_watchers_so_it_does_not_suppress_ours() {
+    let s = Sandbox::new();
+    s.github_silent_since_pulse();
+    s.version(V1, 1, "30d");
+    s.version(V2, 2, "3d");
+    s.github_history(&[V2, V1]);
+    let digest = {
+        let out = Process::new("sha256sum")
+            .arg(s.path("fake/WILL"))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()[..64].to_string()
+    };
+    let marker = format!("<!-- will:change/0 seq=2 digest=sha256:{digest} -->\n");
+    for (n, login, kind, assoc) in [
+        (5, "other[bot]", "Bot", "NONE"),
+        (6, "example", "User", "OWNER"),
+    ] {
+        s.add_issue(
+            json!({"number": n, "title": "will: change seq 2", "state": "open",
+            "body": marker, "created_at": "2000-01-01T00:00:00Z",
+            "author_association": assoc, "user": {"login": login, "type": kind}}),
+        );
+    }
+    s.actions(&["tick"])
+        .assert()
+        .success()
+        .stdout(contains("の通知を Issue #"));
+    let ours: Vec<Value> = s
+        .change_notices()
+        .into_iter()
+        .filter(|i| i["user"]["login"] == BOT)
+        .collect();
+    assert_eq!(ours.len(), 1);
 }

@@ -35,8 +35,12 @@ pub fn parse_change_marker(body: &str) -> Option<(u64, String)> {
     let ok = !seq.is_empty()
         && seq.bytes().all(|b| b.is_ascii_digit())
         && hex.len() == 64
-        && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    ok.then(|| seq.parse().ok()).flatten().map(|n| (n, digest.to_string()))
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    ok.then(|| seq.parse().ok())
+        .flatten()
+        .map(|n| (n, digest.to_string()))
 }
 
 /// Actions の `GITHUB_TOKEN` で作ったものの作成者。利用者はこの名前を取れない。

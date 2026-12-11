@@ -38,7 +38,9 @@ fn a_written_value_is_read_in_days() {
 #[test]
 fn bad_forms_make_the_whole_will_unreadable() {
     let key = Key::new();
-    for value in ["\"0d\"", "\"14\"", "\"-1d\"", "\"1.5d\"", "14", "\"\"", "\"1w\"", "true"] {
+    for value in [
+        "\"0d\"", "\"14\"", "\"-1d\"", "\"1.5d\"", "14", "\"\"", "\"1w\"", "true",
+    ] {
         assert!(
             load(&with_cooldown(&key, Some(value))).is_err(),
             "{value} は解釈できない"
@@ -59,10 +61,7 @@ fn minutes_are_only_for_tests_and_mark_the_will_short() {
 #[test]
 fn it_is_only_allowed_inside_pulse() {
     let key = Key::new();
-    let doc = document(&key.public).replacen(
-        "[pulse]\n",
-        "change_cooldown = \"14d\"\n\n[pulse]\n",
-        1,
-    );
+    let doc =
+        document(&key.public).replacen("[pulse]\n", "change_cooldown = \"14d\"\n\n[pulse]\n", 1);
     assert!(load(&signed(&key, &doc)).is_err());
 }

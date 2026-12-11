@@ -10,13 +10,23 @@ case "$*" in
   *"--method POST"*"/comments"*) cat > /dev/null; reply posted-comment ;;
   *"--method POST"*) cat > /dev/null; reply posted-issue ;;
   *"commits?path=WILL"*)
-    if [ -f "$FAKE/WILL" ]; then printf '%s\n' '[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2020-01-01T00:00:00Z"}}}]'; else printf '%s\n' '[]'; fi ;;
+    # 履歴の一覧。ページごとに commits / commits-2 / commits-3 を返す（無ければ、WILL があれば1件、無ければ空）
+    case "$*" in *"page=2"*) f=commits-2 ;; *"page=3"*) f=commits-3 ;; *) f=commits ;; esac
+    if [ -f "$FAKE/$f" ]; then cat "$FAKE/$f"
+    elif [ "$f" = commits ] && [ -f "$FAKE/WILL" ]; then printf '%s\n' '[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2020-01-01T00:00:00Z"}}}]'
+    else printf '%s\n' '[]'; fi ;;
   *"issues?state=all"*) reply issues ;;
   *"issues?state=open"*) reply open-issues ;;
   *"/issues/1/comments?"*) reply comments-1 ;;
   *"/issues/2/comments?"*) reply comments-2 ;;
   *"contents/WILL"*)
-    if [ -f "$FAKE/WILL" ]; then cat "$FAKE/WILL"; else printf '%s\n' "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
+    # commit ごとの中身は WILL-<sha>。404-<sha> があればその commit では無い。どちらも無ければ WILL
+    for last; do :; done
+    sha=$(printf '%s' "$last" | sed 's/.*ref=//')
+    if [ -f "$FAKE/404-$sha" ]; then printf '%s\n' "gh: Not Found (HTTP 404)" >&2; exit 1
+    elif [ -f "$FAKE/WILL-$sha" ]; then cat "$FAKE/WILL-$sha"
+    elif [ -f "$FAKE/WILL" ]; then cat "$FAKE/WILL"
+    else printf '%s\n' "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
   *"graphql"*) reply graphql ;;
   *"actions/runs"*) reply runs ;;
   "api user") reply user ;;

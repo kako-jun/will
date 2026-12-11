@@ -67,7 +67,11 @@ fn candidate(n: usize, text: &str) -> Candidate {
 
 fn history(texts: &[&str]) -> RawHistory {
     RawHistory {
-        candidates: texts.iter().enumerate().map(|(i, t)| candidate(i, t)).collect(),
+        candidates: texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| candidate(i, t))
+            .collect(),
         completeness: Completeness::Complete,
     }
 }
@@ -148,7 +152,10 @@ fn the_cooldown_clock_starts_only_when_the_watcher_announces() {
     assert_eq!(p.notice_at, None);
     assert_eq!(p.cooldown_ends, None);
     assert_eq!(p.effective_at, None);
-    assert!(p.describe(at(0)).iter().any(|l| l.contains("通知してから始まります")));
+    assert!(p
+        .describe(at(0))
+        .iter()
+        .any(|l| l.contains("通知してから始まります")));
 }
 
 #[test]
@@ -190,7 +197,13 @@ fn a_longer_wait_applies_only_to_the_next_change() {
     let r = run(&h, &n, at(20 * DAY + 29 * DAY), pulses.clone()).unwrap();
     assert_eq!(seq_of(&r), 2);
     assert_eq!(r.pending.as_ref().unwrap().cooldown, TimeDelta::days(30));
-    let r = run(&h, &n, at(20 * DAY + 30 * DAY), vec![at(0), at(19 * DAY), at(49 * DAY)]).unwrap();
+    let r = run(
+        &h,
+        &n,
+        at(20 * DAY + 30 * DAY),
+        vec![at(0), at(19 * DAY), at(49 * DAY)],
+    )
+    .unwrap();
     assert_eq!(seq_of(&r), 3);
 }
 
@@ -253,7 +266,11 @@ fn a_regressed_seq_is_flagged_and_the_largest_seq_still_wins() {
     let r = run(&h, &n, at(1), vec![at(0)]).unwrap();
     assert!(r.anomalies.iter().any(|a| matches!(
         a,
-        Anomaly::Regressed { seq: 2, max_before: 3, .. }
+        Anomaly::Regressed {
+            seq: 2,
+            max_before: 3,
+            ..
+        }
     )));
     assert_eq!(r.tip_text, v2, "先頭は戻された版");
     // 最大の seq（3）が保留。戻された 2 は、通知も無いので効かない
@@ -275,10 +292,14 @@ fn rolling_the_head_back_to_an_old_signed_will_changes_nothing() {
     let n = [notice(&v2, 2, at(0))];
     let r = run(&h, &n, at(30 * DAY), vec![at(29 * DAY)]).unwrap();
     assert_eq!(seq_of(&r), 2);
-    assert!(r
-        .anomalies
-        .iter()
-        .any(|a| matches!(a, Anomaly::Regressed { seq: 1, max_before: 2, .. })));
+    assert!(r.anomalies.iter().any(|a| matches!(
+        a,
+        Anomaly::Regressed {
+            seq: 1,
+            max_before: 2,
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -304,9 +325,7 @@ fn gaps_in_seq_are_reported_but_not_refused() {
         vec![at(0)],
     )
     .unwrap();
-    assert!(r
-        .anomalies
-        .contains(&Anomaly::Gap { from: 1, to: 5 }));
+    assert!(r.anomalies.contains(&Anomaly::Gap { from: 1, to: 5 }));
     assert_eq!(seq_of(&r), 5, "欠番は警告だけ。待ちは通常どおり");
 }
 
@@ -325,17 +344,19 @@ fn the_same_seq_with_different_content_is_not_trusted() {
     let r = run(&h, &[], at(100 * DAY), vec![at(100 * DAY)]).unwrap();
     assert_eq!(seq_of(&r), 1);
     assert!(r.pending.is_none());
-    assert!(r
-        .anomalies
-        .contains(&Anomaly::SameSeqDifferent { seq: 2, resolved: false }));
+    assert!(r.anomalies.contains(&Anomaly::SameSeqDifferent {
+        seq: 2,
+        resolved: false
+    }));
     // 見張りが通知した指紋と一致する版だけを数える（後から足された別の中身は、通知の記録に負ける）
     let n = [notice(&a, 2, at(0))];
     let r = run(&h, &n, at(14 * DAY), vec![at(0)]).unwrap();
     assert_eq!(seq_of(&r), 2);
     assert_eq!(r.effective.digest, fingerprint(a.as_bytes()));
-    assert!(r
-        .anomalies
-        .contains(&Anomaly::SameSeqDifferent { seq: 2, resolved: true }));
+    assert!(r.anomalies.contains(&Anomaly::SameSeqDifferent {
+        seq: 2,
+        resolved: true
+    }));
 }
 
 #[test]
@@ -358,7 +379,10 @@ fn an_unsigned_version_in_the_middle_is_flagged_and_skipped() {
     .unwrap();
     assert!(r.anomalies.iter().any(|a| matches!(
         a,
-        Anomaly::Invalid { problem: Problem::Unsigned, .. }
+        Anomaly::Invalid {
+            problem: Problem::Unsigned,
+            ..
+        }
     )));
     assert_eq!(seq_of(&r), 3);
 }
@@ -386,7 +410,12 @@ fn an_unsigned_or_broken_tip_makes_everything_unknown() {
     ));
     // 解釈できない
     assert!(matches!(
-        run(&history(&[&v1, "これは WILL ではない\n"]), &[], at(0), vec![]),
+        run(
+            &history(&[&v1, "これは WILL ではない\n"]),
+            &[],
+            at(0),
+            vec![]
+        ),
         Err(Blocked::Tip(WillError::BadSignature(_)))
     ));
     // 署名は正しいが、知らないキーがある
@@ -428,9 +457,16 @@ fn deleted_oversized_and_binary_versions_are_never_effective() {
     let r = run(&h, &[], at(0), vec![]).unwrap();
     assert!(r.anomalies.iter().any(|a| matches!(
         a,
-        Anomaly::Invalid { problem: Problem::Absent, .. }
+        Anomaly::Invalid {
+            problem: Problem::Absent,
+            ..
+        }
     )));
-    for body in [Body::TooLarge, Body::NotText, Body::Text("あ".repeat(100_000))] {
+    for body in [
+        Body::TooLarge,
+        Body::NotText,
+        Body::Text("あ".repeat(100_000)),
+    ] {
         let mut h = history(&[&v1, &v1, &v1]);
         h.candidates[1].body = body;
         let r = run(&h, &[], at(0), vec![]).unwrap();
@@ -450,7 +486,10 @@ fn deleted_oversized_and_binary_versions_are_never_effective() {
         candidates: vec![],
         completeness: Completeness::Complete,
     };
-    assert_eq!(run(&empty, &[], at(0), vec![]).unwrap_err(), Blocked::TipAbsent);
+    assert_eq!(
+        run(&empty, &[], at(0), vec![]).unwrap_err(),
+        Blocked::TipAbsent
+    );
 }
 
 #[test]
@@ -461,7 +500,10 @@ fn no_valid_version_at_all_is_unknown() {
     // 同じ seq の別内容しか無い（どちらも数えない）
     let err = run(&history(&[&v1, &v1b]), &[], at(0), vec![]);
     // 先頭は読めるが、有効な版が決まらない
-    assert!(matches!(err, Err(Blocked::NoValidVersion) | Err(Blocked::Tip(_))));
+    assert!(matches!(
+        err,
+        Err(Blocked::NoValidVersion) | Err(Blocked::Tip(_))
+    ));
 }
 
 #[test]
@@ -506,10 +548,7 @@ fn the_largest_possible_seq_does_not_overflow() {
     )
     .unwrap();
     assert_eq!(seq_of(&r), top);
-    assert!(r.anomalies.contains(&Anomaly::Gap {
-        from: 1,
-        to: top
-    }));
+    assert!(r.anomalies.contains(&Anomaly::Gap { from: 1, to: top }));
 }
 
 // ---- 履歴の書き換え（force push）の検出 ----
@@ -582,7 +621,11 @@ fn a_version_superseded_before_it_matures_never_takes_effect() {
     // seq 3 が通知された時、seq 2 はまだ待ちの中
     let n = [notice(&v2, 2, at(0)), notice(&v3, 3, at(5 * DAY))];
     let r = run(&h, &n, at(30 * DAY), vec![at(29 * DAY)]).unwrap();
-    assert_eq!(seq_of(&r), 3, "seq 3 の待ちは seq 1 の 14d: 5d + 14d で効く");
+    assert_eq!(
+        seq_of(&r),
+        3,
+        "seq 3 の待ちは seq 1 の 14d: 5d + 14d で効く"
+    );
     // seq 2 の内容（grace 3d）は一度も効いていない
     let r = run(&h, &n, at(10 * DAY), vec![at(9 * DAY)]).unwrap();
     assert_eq!(seq_of(&r), 1);
@@ -753,13 +796,20 @@ fn nothing_secret_or_personal_travels_into_the_diff() {
     let h = history(&[&v1, &text]);
     let r = run(&h, &[notice(&text, 2, at(0))], at(DAY), vec![at(0)]).unwrap();
     let p = r.pending.unwrap();
-    let shown = format!("{}\n{}", p.diff.lines().join("\n"), p.describe(at(DAY)).join("\n"));
+    let shown = format!(
+        "{}\n{}",
+        p.diff.lines().join("\n"),
+        p.describe(at(DAY)).join("\n")
+    );
     assert!(!shown.contains(secret), "{shown}");
     assert!(shown.contains("表示しません"), "{shown}");
     for personal in ["山田花子", "hanako", "1990", "花子"] {
         assert!(!shown.contains(personal), "{personal}: {shown}");
     }
-    assert!(shown.contains("拡張 x/1 を追加（中身は表示しません）"), "{shown}");
+    assert!(
+        shown.contains("拡張 x/1 を追加（中身は表示しません）"),
+        "{shown}"
+    );
     assert!(p.human_changed);
 }
 
@@ -792,9 +842,15 @@ fn a_huge_diff_is_cut_to_a_fixed_number_of_lines() {
         format!("[[owned]]\nid = \"r{i}\"\nkind = \"github-repo\"\nref = \"github.com/example/r{i}\"\naction = \"{action}\"\n")
     };
     let build = |seq: u64, action: &str| {
-        let items: String = (0..150).map(|i| item(i, action)).collect::<Vec<_>>().join("\n");
+        let items: String = (0..150)
+            .map(|i| item(i, action))
+            .collect::<Vec<_>>()
+            .join("\n");
         let items = if action == "close" {
-            items.replace("action = \"close\"", "action = \"close\"\nclose = { export_window = \"3d\" }")
+            items.replace(
+                "action = \"close\"",
+                "action = \"close\"\nclose = { export_window = \"3d\" }",
+            )
         } else {
             items
         };

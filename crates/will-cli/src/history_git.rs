@@ -45,12 +45,7 @@ fn unavailable(program: &str, e: &RunError) -> CliError {
     ))
 }
 
-fn git(
-    runner: &dyn Runner,
-    dir: &Path,
-    args: &[&str],
-    limits: Limits,
-) -> Result<Exit, CliError> {
+fn git(runner: &dyn Runner, dir: &Path, args: &[&str], limits: Limits) -> Result<Exit, CliError> {
     call(runner, "git", args, Some(dir), limits).map_err(|e| unavailable("git", &e))
 }
 
@@ -73,7 +68,10 @@ pub fn read(runner: &dyn Runner, dir: &Path) -> Result<RawHistory, CliError> {
         &["rev-parse", "--is-shallow-repository"],
         SMALL_LIMITS,
     )?;
-    let shallow = match (shallow.code, String::from_utf8_lossy(&shallow.stdout).trim()) {
+    let shallow = match (
+        shallow.code,
+        String::from_utf8_lossy(&shallow.stdout).trim(),
+    ) {
         (Some(0), "false") => false,
         (Some(0), "true") => true,
         // 浅いかどうか分からないなら、深いとは仮定しない
@@ -105,9 +103,7 @@ pub fn read(runner: &dyn Runner, dir: &Path) -> Result<RawHistory, CliError> {
     let mut commits: Vec<(String, Option<DateTime<Utc>>)> = Vec::new();
     for line in text.lines().filter(|l| !l.is_empty()) {
         let Some((id, time)) = line.split_once('\u{1}') else {
-            return Err(CliError::Unavailable(
-                "git log の出力を読めません".into(),
-            ));
+            return Err(CliError::Unavailable("git log の出力を読めません".into()));
         };
         if !valid_commit(id) {
             return Err(CliError::Unavailable("git log の出力を読めません".into()));
@@ -181,11 +177,12 @@ mod tests {
     use crate::inspect::Limits;
 
     type Reply = Result<Exit, RunError>;
+    type Responder = Box<dyn Fn(&[String]) -> Option<Reply>>;
 
     /// 呼ばれた引数を残す偽の実行役。
     struct Fake {
         calls: RefCell<Vec<Vec<String>>>,
-        reply: Box<dyn Fn(&[String]) -> Option<Reply>>,
+        reply: Responder,
     }
 
     impl Fake {
@@ -252,7 +249,13 @@ mod tests {
         let h = read_with(&fake).unwrap();
         assert_eq!(h.completeness, Completeness::Complete);
         let ids: Vec<&str> = h.candidates.iter().map(|c| c.commit.as_str()).collect();
-        assert_eq!(ids, [id(1), id(2), id(3)].iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(
+            ids,
+            [id(1), id(2), id(3)]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
         assert!(matches!(&h.candidates[2].body, Body::Text(t) if t.contains(&id(3))));
         assert!(h.candidates[0].time.is_some());
         // 呼んだ引数は、すべて許可の一覧にある（Refused にならなかった）
@@ -270,9 +273,7 @@ mod tests {
         let fake = Fake::new(|a| {
             (a[0] == "rev-parse" && a[1] == "--is-shallow-repository").then(|| Ok(out(128, "")))
         });
-        let fake2 = Fake::new(move |a| {
-            (fake.reply)(a).or_else(|| base(a, 2, false))
-        });
+        let fake2 = Fake::new(move |a| (fake.reply)(a).or_else(|| base(a, 2, false)));
         assert!(matches!(
             read_with(&fake2).unwrap().completeness,
             Completeness::Incomplete(_)
@@ -290,7 +291,10 @@ mod tests {
         let h = read_with(&fake).unwrap();
         assert_eq!(h.candidates.len(), MAX_VERSIONS);
         assert_eq!(h.completeness, Completeness::Complete);
-        assert_eq!(HISTORY_MAX_COUNT, format!("--max-count={}", MAX_VERSIONS + 1));
+        assert_eq!(
+            HISTORY_MAX_COUNT,
+            format!("--max-count={}", MAX_VERSIONS + 1)
+        );
     }
 
     #[test]
@@ -321,32 +325,47 @@ mod tests {
 
     #[test]
     fn unreadable_output_or_a_failing_git_is_unknown_not_empty() {
-        for bad in ["not-a-hash\u{1}1\n", "no separator\n", &format!("{}\u{1}1\u{1}x\n", "G".repeat(40))] {
+        for bad in [
+            "not-a-hash\u{1}1\n",
+            "no separator\n",
+            &format!("{}\u{1}1\u{1}x\n", "G".repeat(40)),
+        ] {
             let owned = bad.to_string();
             let fake = Fake::new(move |a| {
-                (a[0] == "log").then(|| Ok(out(0, &owned))).or_else(|| base(a, 1, false))
+                (a[0] == "log")
+                    .then(|| Ok(out(0, &owned)))
+                    .or_else(|| base(a, 1, false))
             });
             assert!(read_with(&fake).is_err(), "{bad:?}");
         }
-        let fake = Fake::new(|a| (a[0] == "log").then(|| Ok(out(128, ""))).or_else(|| base(a, 1, false)));
-        assert!(read_with(&fake).is_err());
         let fake = Fake::new(|a| {
-            (a[0] == "rev-parse" && a[1] == "--verify").then(|| Ok(out(1, "")))
+            (a[0] == "log")
+                .then(|| Ok(out(128, "")))
+                .or_else(|| base(a, 1, false))
         });
+        assert!(read_with(&fake).is_err());
+        let fake =
+            Fake::new(|a| (a[0] == "rev-parse" && a[1] == "--verify").then(|| Ok(out(1, ""))));
         assert!(read_with(&fake).is_err(), "commit が無い");
         let fake = Fake::new(|_| Some(Err(RunError::NotFound)));
         assert!(read_with(&fake).is_err());
         let fake = Fake::new(|a| {
-            (a[0] == "cat-file").then_some(Err(RunError::TimedOut)).or_else(|| base(a, 2, false))
+            (a[0] == "cat-file")
+                .then_some(Err(RunError::TimedOut))
+                .or_else(|| base(a, 2, false))
         });
-        assert!(read_with(&fake).is_err(), "読めなかった版を、無かったことにしない");
+        assert!(
+            read_with(&fake).is_err(),
+            "読めなかった版を、無かったことにしない"
+        );
     }
 
     #[test]
     fn a_hostile_commit_id_never_reaches_git() {
         // 許可の一覧が弾く。実行役は呼ばれない
         let fake = Fake::new(|a| {
-            (a[0] == "log").then(|| Ok(out(0, &format!("{}\u{1}1\n", "--upload-pack=x".repeat(3)))))
+            (a[0] == "log")
+                .then(|| Ok(out(0, &format!("{}\u{1}1\n", "--upload-pack=x".repeat(3)))))
                 .or_else(|| base(a, 1, false))
         });
         assert!(read_with(&fake).is_err());
@@ -410,7 +429,16 @@ mod tests {
             git_out(p, &["rm", "-q", "WILL"]);
             git_out(
                 p,
-                &["-c", "user.name=t", "-c", "user.email=t@t.test", "commit", "-q", "-m", "rm"],
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t.test",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "rm",
+                ],
             );
             commit_will(p, "three\n");
             let h = read(&SystemRunner, p).unwrap();
@@ -443,7 +471,11 @@ mod tests {
                 .unwrap();
             assert!(status.success());
             let h = read(&SystemRunner, clone.path()).unwrap();
-            assert!(matches!(h.completeness, Completeness::Incomplete(_)), "{:?}", h.completeness);
+            assert!(
+                matches!(h.completeness, Completeness::Incomplete(_)),
+                "{:?}",
+                h.completeness
+            );
         }
 
         #[test]
@@ -499,7 +531,11 @@ mod tests {
             }
             let hooks = p.join("hooks");
             std::fs::create_dir(&hooks).unwrap();
-            for name in ["post-checkout", "reference-transaction", "post-index-change"] {
+            for name in [
+                "post-checkout",
+                "reference-transaction",
+                "post-index-change",
+            ] {
                 std::fs::copy(&evil, hooks.join(name)).unwrap();
             }
             git_out(p, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
@@ -517,7 +553,10 @@ mod tests {
             std::fs::remove_file(&marker).unwrap();
 
             let h = read(&SystemRunner, p).unwrap();
-            assert!(!marker.exists(), "リポジトリ内の設定で、外のプログラムが動いた");
+            assert!(
+                !marker.exists(),
+                "リポジトリ内の設定で、外のプログラムが動いた"
+            );
             // 動かさずに、中身は読めている
             let texts: Vec<String> = h
                 .candidates
@@ -538,7 +577,11 @@ mod tests {
             commit_will(p, &"x".repeat(MAX_BYTES + 100));
             let h = read(&SystemRunner, p).unwrap();
             assert!(matches!(h.candidates[0].body, Body::Text(_)));
-            assert!(matches!(h.candidates[1].body, Body::TooLarge), "{:?}", h.candidates[1].body);
+            assert!(
+                matches!(h.candidates[1].body, Body::TooLarge),
+                "{:?}",
+                h.candidates[1].body
+            );
         }
     }
 }

@@ -119,7 +119,9 @@ pub fn split_target(target: &str) -> Option<(&str, &str)> {
 /// 可変の部分は、検証した owner・repo・絶対パスだけ。
 /// commit ID（SHA-1 の40桁か、SHA-256 の64桁。小文字の16進だけ）。
 pub fn valid_commit(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    matches!(s.len(), 40 | 64)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn read_only(program: &str, args: &[String]) -> bool {
@@ -135,22 +137,11 @@ pub fn read_only(program: &str, args: &[String]) -> bool {
             ["log", "--no-show-signature", "--no-textconv", "--no-ext-diff", fmt] => {
                 *fmt == LOG_FORMAT
             }
-            [
-                "log",
-                "--first-parent",
-                "--no-show-signature",
-                "--no-textconv",
-                "--no-ext-diff",
-                max,
-                fmt,
-                "HEAD",
-                "--",
-                "WILL",
-            ] => *max == HISTORY_MAX_COUNT && *fmt == HISTORY_FORMAT,
+            ["log", "--first-parent", "--no-show-signature", "--no-textconv", "--no-ext-diff", max, fmt, "HEAD", "--", "WILL"] => {
+                *max == HISTORY_MAX_COUNT && *fmt == HISTORY_FORMAT
+            }
             // フィルタ（smudge・textconv）を通さない、blob そのもの
-            ["cat-file", "blob", spec] => spec
-                .strip_suffix(":WILL")
-                .is_some_and(valid_commit),
+            ["cat-file", "blob", spec] => spec.strip_suffix(":WILL").is_some_and(valid_commit),
             _ => false,
         },
         "gh" => match a.as_slice() {
@@ -1329,7 +1320,17 @@ mod tests {
         let mut changed = log(&[]);
         changed[5] = "--max-count=201 ".into();
         assert!(!read_only("git", &changed));
-        for (i, other) in [(1, "--all"), (2, "--show-signature"), (3, "--textconv"), (4, "--ext-diff"), (7, "origin/main"), (7, "--all"), (9, "other"), (9, ".gitattributes"), (8, "-x")] {
+        for (i, other) in [
+            (1, "--all"),
+            (2, "--show-signature"),
+            (3, "--textconv"),
+            (4, "--ext-diff"),
+            (7, "origin/main"),
+            (7, "--all"),
+            (9, "other"),
+            (9, ".gitattributes"),
+            (8, "-x"),
+        ] {
             let mut v = log(&[]);
             v[i] = other.into();
             assert!(!read_only("git", &v), "{i} {other}");
@@ -1352,7 +1353,7 @@ mod tests {
             format!("{}:WILL", &sha[..39]),
             format!("{sha}a:WILL"),
             format!("-{}:WILL", &sha[1..]),
-            format!("--batch:WILL"),
+            "--batch:WILL".to_string(),
             ":WILL".to_string(),
         ] {
             assert!(!read_only("git", &s(&["cat-file", "blob", &bad])), "{bad}");
@@ -1372,9 +1373,16 @@ mod tests {
         }
         // 他のプログラムには効かない
         assert!(!read_only("gh", &log(&[])));
-        assert!(!read_only("gitleaks", &s(&["cat-file", "blob", &format!("{sha}:WILL")])));
+        assert!(!read_only(
+            "gitleaks",
+            &s(&["cat-file", "blob", &format!("{sha}:WILL")])
+        ));
         assert!(valid_commit(sha) && valid_commit(sha256));
-        assert!(!valid_commit("") && !valid_commit(&format!("{sha}a")) && !valid_commit(&"g".repeat(40)));
+        assert!(
+            !valid_commit("")
+                && !valid_commit(&format!("{sha}a"))
+                && !valid_commit(&"g".repeat(40))
+        );
     }
 
     #[test]

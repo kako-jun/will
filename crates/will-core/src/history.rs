@@ -169,7 +169,10 @@ pub enum Blocked {
     /// 有効な版が1つも無い。
     NoValidVersion,
     /// 見張りが通知した seq が、履歴から消えている（履歴の書き換えの疑い）。
-    Rewritten { announced: u64, found: Option<u64> },
+    Rewritten {
+        announced: u64,
+        found: Option<u64>,
+    },
 }
 
 impl Blocked {
@@ -223,7 +226,11 @@ impl Pending {
             (Some(ends), None) => lines.push(format!(
                 "待ちは {} に過ぎます{}。{}",
                 time(ends),
-                if now >= ends { "（過ぎています）" } else { "" },
+                if now >= ends {
+                    "（過ぎています）"
+                } else {
+                    ""
+                },
                 self.pulse_need()
             )),
             (Some(ends), Some(at)) => {
