@@ -1297,6 +1297,87 @@ mod tests {
     }
 
     #[test]
+    fn the_history_commands_are_allowed_only_in_their_exact_shape() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let log = |extra: &[&str]| -> Vec<String> {
+            let mut v = s(&[
+                "log",
+                "--first-parent",
+                "--no-show-signature",
+                "--no-textconv",
+                "--no-ext-diff",
+                HISTORY_MAX_COUNT,
+                HISTORY_FORMAT,
+                "HEAD",
+                "--",
+                "WILL",
+            ]);
+            v.extend(s(extra));
+            v
+        };
+        assert!(read_only("git", &log(&[])));
+        for ok in [format!("{sha}:WILL"), format!("{sha256}:WILL")] {
+            assert!(read_only("git", &s(&["cat-file", "blob", &ok])), "{ok}");
+        }
+        // 引数の追加・差し替え・並べ替えは、どれも呼ばない
+        assert!(!read_only("git", &log(&["--textconv"])));
+        assert!(!read_only("git", &log(&["-p"])));
+        let mut changed = log(&[]);
+        changed[5] = "--max-count=202".into();
+        assert!(!read_only("git", &changed));
+        let mut changed = log(&[]);
+        changed[5] = "--max-count=201 ".into();
+        assert!(!read_only("git", &changed));
+        for (i, other) in [(1, "--all"), (2, "--show-signature"), (3, "--textconv"), (4, "--ext-diff"), (7, "origin/main"), (7, "--all"), (9, "other"), (9, ".gitattributes"), (8, "-x")] {
+            let mut v = log(&[]);
+            v[i] = other.into();
+            assert!(!read_only("git", &v), "{i} {other}");
+        }
+        let mut changed = log(&[]);
+        changed[6] = "--format=%H %an".into();
+        assert!(!read_only("git", &changed));
+        let mut missing = log(&[]);
+        missing.remove(1);
+        assert!(!read_only("git", &missing), "--first-parent が無い");
+        // cat-file は blob だけ。commit ID の形（小文字の16進40・64桁）と、固定の WILL だけ
+        for bad in [
+            format!("{sha}:OTHER"),
+            format!("{sha}:WILL "),
+            format!("{sha}:./WILL"),
+            format!("{sha}:WILL:x"),
+            "HEAD:WILL".to_string(),
+            "main:WILL".to_string(),
+            format!("{}:WILL", sha.to_uppercase()),
+            format!("{}:WILL", &sha[..39]),
+            format!("{sha}a:WILL"),
+            format!("-{}:WILL", &sha[1..]),
+            format!("--batch:WILL"),
+            ":WILL".to_string(),
+        ] {
+            assert!(!read_only("git", &s(&["cat-file", "blob", &bad])), "{bad}");
+        }
+        for args in [
+            vec!["cat-file", "-p", "x:WILL"],
+            vec!["cat-file", "--textconv", "x:WILL"],
+            vec!["cat-file", "--filters", "x:WILL"],
+            vec!["cat-file", "blob", "--textconv", "x:WILL"],
+            vec!["cat-file", "commit", "x:WILL"],
+            vec!["cat-file", "blob"],
+            vec!["show", "x:WILL"],
+            vec!["--git-dir=/x", "cat-file", "blob", "x:WILL"],
+            vec!["-c", "core.pager=x", "log"],
+        ] {
+            assert!(!read_only("git", &s(&args)), "{args:?}");
+        }
+        // 他のプログラムには効かない
+        assert!(!read_only("gh", &log(&[])));
+        assert!(!read_only("gitleaks", &s(&["cat-file", "blob", &format!("{sha}:WILL")])));
+        assert!(valid_commit(sha) && valid_commit(sha256));
+        assert!(!valid_commit("") && !valid_commit(&sha[..41]) && !valid_commit(&"g".repeat(40)));
+    }
+
+    #[test]
     fn a_refused_call_never_reaches_the_runner() {
         let fake = Fake::new(|_, _| Some(out(0, "")));
         let got = call(&fake, "git", &["push"], None, GIT_LIMITS);
