@@ -659,3 +659,134 @@ fn workflow_template_can_write_issues_only_and_runs_one_at_a_time() {
     assert!(action.contains("AS_OF: ${{ inputs.as-of }}"));
     assert!(action.contains("GH_TOKEN: ${{ github.token }}"));
 }
+
+/// `uses:` の値を、ファイルごとに取り出す（`- uses:` と `uses:` の両方）。
+fn uses_values(file: &str) -> Vec<&str> {
+    file.lines()
+        .map(|l| l.trim_start().trim_start_matches("- "))
+        .filter_map(|l| l.strip_prefix("uses:"))
+        .map(str::trim)
+        .collect()
+}
+
+#[test]
+fn every_external_action_is_pinned_to_a_commit() {
+    let files = [
+        ("action.yml", include_str!("../../../action.yml")),
+        ("ci.yml", include_str!("../../../.github/workflows/ci.yml")),
+        (
+            "release.yml",
+            include_str!("../../../.github/workflows/release.yml"),
+        ),
+    ];
+    for (name, file) in files {
+        let uses = uses_values(file);
+        // 読み取りの取りこぼしで素通りしないように、少なくとも1つはある
+        assert!(!uses.is_empty(), "{name}");
+        // 取り出せなかった uses: は、注釈か、スクリプトの echo の中だけ
+        for line in file.lines().filter(|l| l.contains("uses:")) {
+            let before = line.split_once("uses:").unwrap().0;
+            let step = before.trim_start().trim_start_matches("- ").is_empty();
+            assert!(
+                step || before.contains('#') || line.trim_start().starts_with("echo "),
+                "{name}: {line}"
+            );
+        }
+        for value in uses {
+            if value == "./" {
+                continue;
+            }
+            let (action, rest) = value
+                .split_once('@')
+                .unwrap_or_else(|| panic!("{name}: {value}"));
+            assert!(
+                !action.is_empty() && !action.starts_with('.'),
+                "{name}: {value}"
+            );
+            // 後ろは空か、版の注釈（# v4.4.0 など）だけ
+            let (sha, comment) = rest.split_once(' ').unwrap_or((rest, ""));
+            assert!(
+                sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "{name}: {value}"
+            );
+            assert!(
+                comment.is_empty() || comment.starts_with("# "),
+                "{name}: {value}"
+            );
+        }
+    }
+    // 雛形の uses: は自分の action の1行だけ（版は init が書き込む）
+    let template = include_str!("../../../templates/will.yml");
+    assert_eq!(uses_values(template), ["kako-jun/will@unpinned"]);
+    assert_eq!(template.matches("uses:").count(), 1);
+}
+
+/// `jobs:` の下の各ジョブの、名前と本文。
+fn jobs(workflow: &str) -> Vec<(&str, String)> {
+    let body = workflow.split_once("\njobs:\n").unwrap().1;
+    let mut jobs: Vec<(&str, String)> = Vec::new();
+    for line in body.lines() {
+        if let Some(name) = line
+            .strip_prefix("  ")
+            .filter(|l| !l.starts_with(' ') && !l.starts_with('#'))
+            .and_then(|l| l.strip_suffix(':'))
+        {
+            jobs.push((name, String::new()));
+        } else if let Some((_, text)) = jobs.last_mut() {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    jobs
+}
+
+#[test]
+fn release_can_write_contents_only_in_the_job_that_publishes() {
+    let release = include_str!("../../../.github/workflows/release.yml");
+    let (head, _) = release.split_once("\njobs:\n").unwrap();
+    // 既定は読み取りだけ
+    assert!(
+        head.contains("\npermissions:\n  contents: read\n"),
+        "{head}"
+    );
+    assert!(!head.contains(": write"));
+    assert_eq!(release.matches(": write").count(), 1);
+    assert_eq!(release.matches("write").count(), 1);
+
+    let jobs = jobs(release);
+    let names: Vec<&str> = jobs.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, ["build", "release"]);
+    for (name, text) in &jobs {
+        if text.contains("gh release create") {
+            assert_eq!(*name, "release");
+            assert!(
+                text.contains("    permissions:\n      contents: write\n"),
+                "{text}"
+            );
+            assert_eq!(text.matches("permissions:").count(), 1);
+        } else {
+            assert!(!text.contains("permissions:"), "{name}");
+            assert!(!text.contains("write"), "{name}");
+        }
+    }
+    // タグで動き、4ターゲットを出す
+    assert!(release.contains("on:\n  push:\n    tags:\n      - \"v*\"\n"));
+    let targets: Vec<&str> = release
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("target: "))
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            "x86_64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc"
+        ]
+    );
+
+    // ci.yml は書き込みを持たない
+    let ci = include_str!("../../../.github/workflows/ci.yml");
+    assert!(ci.contains("\npermissions:\n  contents: read\n"));
+    assert!(!ci.contains("write"));
+}
