@@ -17,3 +17,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  # action.yml の自己試験。ビルドと起動だけを確かめる（kako-jun/will 自身には WILL が無いので、tick は動かさない）
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./
+        with:
+          self-test: "true"
