@@ -93,7 +93,11 @@
 - `WILL` の中の秘密らしい文字列の検出は、既知の形と乱数らしい文字列だけです。**公開リポでは、署名の前に目で確かめてください**。人向けの文に家族の名前などを書いていないかは機械では分かりません
 - 書き換えの安全策の残り: 見張りが通知していない版（最初の `WILL` など）の履歴の書き換え（force push）は検出できません。鍵そのものを盗まれた場合は、本人が `change_cooldown` の間に気づかなければ防げません。署名者（`author`）の変更は、旧い鍵の脈がなければ効きません（下の「WILL の書き換えの安全」）
 - GitLab、crates.io での公開
-- Releases でのバイナリ配布（[.github/workflows/release.yml](.github/workflows/release.yml) を置いただけで、タグは打っていません。公開するかは依頼者が決めます）
+- Releases でのバイナリ配布（[.github/workflows/release.yml](.github/workflows/release.yml) を置いただけで、タグは打っていません。公開するかは依頼者が決めます）。release.yml の決まりと限界:
+  - タグ（`v` で始まる）を push すると、4ターゲットのバイナリと `SHA256SUMS`（`sha256sum -c SHA256SUMS` で確かめられる形）を、Releases の**下書き**に置きます。公開は依頼者が手で行います
+  - タグから先頭の `v` を除いたものが、`crates/will-cli/Cargo.toml` の `version` と違えば、ビルドの前に失敗します（例: 版が `0.0.1` ならタグは `v0.0.1`）
+  - 同じタグの Releases（下書きを含む）が既にあると、やり直しは最後の手順で失敗します。やり直すときは、先にその Releases を消してください
+  - Linux のバイナリは `ubuntu-latest` でビルドし、その glibc に結びつきます。それより古い glibc の Linux では動かないことがあります（その場合は `cargo install` でビルドしてください）。musl の静的なビルドと、ビルドの来歴の証明（attestation）はまだありません
 
 実際の GitHub で確かめたのは、`init`・`ping`・`status` と、公開リポでの見張りの手動実行（脈ありの判定まで）です。次はまだ確かめていません（試験は手元のファイルと偽の `gh` で行っています）。
 
@@ -133,7 +137,7 @@ $ will execute --dry-run
 見張りは、リポ直下の [action.yml](action.yml)（composite action）です。利用者のリポには、この action を呼ぶ数行のワークフロー（[templates/will.yml](templates/will.yml)）を `.github/workflows/will.yml` として置きます。置き方は2つです。
 
 - `will init` に置かせる。`uses: kako-jun/will@` の後ろに、使った will のビルド元のコミット SHA を書き込みます
-- 手で書く。下の形をそのまま使い、`<40桁のコミット SHA>` を https://github.com/kako-jun/will のコミットの SHA にします
+- 手で書く。下の形をそのまま使い、`<40桁のコミット SHA>` を https://github.com/kako-jun/will の main にあるコミットの SHA にします
 
 ```yaml
 name: will
@@ -163,9 +167,11 @@ jobs:
           allow-short: "false"
 ```
 
-action は、固定したコミットにある自分自身のソースから will をビルドし（初回だけ。2回目からは Actions のキャッシュを使います）、毎時 `will tick` を動かします。権限は `contents: read` と `issues: write` だけで、同時に走るのは1つです。
+action は、固定したコミットにある自分自身のソースから will をビルドし（初回だけ。2回目からは Actions のキャッシュを使います。キャッシュのキーは、ランナーの OS・CPU・コミット SHA です）、毎時 `will tick` を動かします。権限は `contents: read` と `issues: write` だけで、同時に走るのは1つです。決めた版は、ログとジョブの要約に「will の版」として出ます。
 
-action の入力は2つだけです。
+**動かせるランナー**: GitHub が用意する `ubuntu-latest`（上の形のまま）です。action は bash 4 以上と、Rust（cargo）を使います。GitHub の Ubuntu のランナーには、どちらも最初から入っています。自分で用意したランナー（self-hosted）の macOS（bash 3.2）と、Windows のランナーでは確かめていません。
+
+利用者が使う action の入力は2つです（もう1つの `self-test` は、will 自身の試験だけのものです）。
 
 | 入力 | 既定 | 内容 |
 |---|---|---|
@@ -174,7 +180,11 @@ action の入力は2つだけです。
 
 トークンの入力はありません。action の中で `github.token` に固定しています。別のトークンでは、見張りが開いた警告の Issue を見張りのものと認識できないためです。
 
-**版はコミット SHA で固定します。** `uses: kako-jun/will@` の後ろが40桁のコミット SHA でなければ（タグや枝の名前なら）、action は何もせずに失敗します。タグや枝は後から別のコミットに付け替えられるので、あなたが確かめていないコードが、あなたのリポの権限で動くおそれがあるためです。`will init` がビルド元の SHA を分からなかったとき（git の外でビルドした、未コミットの変更がある、など）は、`uses: kako-jun/will@unpinned` のまま置きます。`unpinned` を40桁の SHA に書き換えるまで、ワークフローは失敗します。
+**版はコミット SHA で固定します。** `uses: kako-jun/will@` の後ろが40桁のコミット SHA でなければ（タグや枝の名前なら）、action は何もせずに失敗します。タグや枝は後から別のコミットに付け替えられるので、あなたが確かめていないコードが、あなたのリポの権限で動くおそれがあるためです。`kako-jun/will` は小文字のまま書いてください（action は自分の置き場所が `kako-jun/will/<その SHA>` で終わることを、大小を区別して確かめます）。`will init` がビルド元の SHA を分からなかったとき（git の外でビルドした、未コミットの変更がある、など）は、`uses: kako-jun/will@unpinned.lock` のまま置きます。`unpinned.lock` は git の枝やタグの名前になれない値で、決して解決されません。40桁の SHA に書き換えるまで、ワークフローは失敗します。
+
+**入れ子の呼び出しはできません。** 別の composite action の中から `kako-jun/will` を呼ぶと、GitHub の不具合で、action が受け取る版が外側の action のものになることがあります（[actions/runner#2473](https://github.com/actions/runner/issues/2473)・[#2525](https://github.com/actions/runner/issues/2525)）。版を確かめられないので、action は置き場所と版が一致しなければ失敗します。ワークフローの `steps:` から直接呼んでください。
+
+**その SHA が kako-jun/will のものかを確かめてください。** GitHub は、フォークにだけあるコミットの SHA でも `uses: kako-jun/will@<SHA>` を解決します（フォークの持ち主が書いたコードが、kako-jun/will の名前で動きます）。手で書くときも、`will init` が書いたときも、`https://github.com/kako-jun/will/commit/<SHA>` を開き、このコミットがこのリポのどの枝にも属さない（フォークのものかもしれない）という表示が出ないこと、つまり main にあることを確かめてください。
 
 `will init` は既にあるワークフローを書き換えません。以前の版を置いたリポ（`issues: read` のもの、`WILL_REV` を書く形のもの）では、`.github/workflows/will.yml` を消してから新しい版の `will init` をやり直すか、上の形に直してください。
 

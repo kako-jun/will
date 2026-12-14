@@ -51,9 +51,9 @@
 | 署名 | OpenSSH の Ed25519 鍵・SSHSIG。署名は `ssh-keygen -Y sign`、検証は RustCrypto の `ssh-key` | 暗号を自作しない。GitHub も SSH 鍵での commit 署名を検証しており、同じ鍵が使える。第三者が `ssh-keygen -Y verify` だけで検証できる |
 | プラットフォームの呼び出し | 手元も Actions 内も `gh api`（Actions では `GH_TOKEN` にジョブの `GITHUB_TOKEN` を渡す）。自前の HTTP は持たない | 認証・ページ送り・プロキシを `gh` に任せられ、GitHub のランナーには最初から入っている。新しいトークンを作らせない |
 | 見張り | GitHub Actions のスケジュール（毎時）＋ `workflow_dispatch` | 既存の機能だけで動く。追加のサーバーや支払いがない |
-| 配る形 | **実装済み（2026-12-14・作業順 6）**: リポ直下の `action.yml`（composite action）。利用者のワークフローは `uses: kako-jun/will@<40桁のコミット SHA>` の1ステップで、`will init` が自分のビルド元の SHA を書き込む（分からなければ `@unpinned` のまま置き、書き換えるまで失敗する）。action は `github.action_ref` が40桁のコミット SHA でなければ失敗し（例外は kako-jun/will 自身の `uses: ./` による試験だけ）、その SHA の自分自身のソースからビルドしてキャッシュする。入力は `as-of` と `allow-short` だけで、トークンは `github.token` に固定する。外部の action もコミットで固定する。**未確認**: 別のリポから実際に呼んで動くこと（CI の試験は `uses: ./` でのビルドと起動まで。`github.action_ref` が composite action の中で SHA を返すことも実機では未確認で、空なら失敗する側に倒れる） | 利用者のリポで動くコードを、本人が確かめた版に固定する |
+| 配る形 | **実装済み（2026-12-14・作業順 6）**: リポ直下の `action.yml`（composite action）。利用者のワークフローは `uses: kako-jun/will@<40桁のコミット SHA>` の1ステップで、`will init` が自分のビルド元の SHA を書き込む（分からなければ `@unpinned.lock` のまま置き、書き換えるまで失敗する。`.lock` で終わる名前は git の枝やタグになれないので、決して解決されない）。action は `github.action_ref` が40桁のコミット SHA でなければ失敗し、さらに自分の置き場所（`github.action_path`）が `kako-jun/will/<その SHA>` で終わらなければ失敗する（確かめる版とビルドするソースを同じものにする。**既知の限界**: 別の composite action の中から呼ぶ入れ子の呼び出しでは、`github.action_ref` が外側の版になることがあり（actions/runner#2473・#2525）、この検査で失敗する。入れ子の呼び出しは支えない）。例外は kako-jun/will 自身の `uses: ./` による試験だけで、置き場所が `github.workspace` と同じとき（`-ef`）に限り、`self-test: "true"` が必須、版は取り出したコミット（`git rev-parse HEAD`）。その SHA の自分自身のソースからビルドし、キャッシュは読み出しと保存を分けて、ビルドの直後に保存する（tick が失敗で終わってもキャッシュが残る。キーは OS・CPU・SHA）。入力は `as-of` と `allow-short` だけで、トークンは `github.token` に固定する。外部の action もコミットで固定する。**フォークのコミット**: GitHub はフォークにだけあるコミットの SHA でも `kako-jun/will@<SHA>` を解決するので、README と `will init` は、その SHA が kako-jun/will の main にあることをコミットのページで確かめるよう案内する。動かせるランナーは GitHub の Ubuntu（bash 4 以上と cargo が要る。self-hosted の macOS・Windows は未確認）。**未確認**: 別のリポから実際に呼んで動くこと（CI の試験は `uses: ./` でのビルドと起動まで。`github.action_ref` が composite action の中で SHA を返すことも実機では未確認で、空なら失敗する側に倒れる） | 利用者のリポで動くコードを、本人が確かめた版に固定する |
 | テスト | `cargo test`、assert_cmd + predicates + tempfile。GitHub は偽の `gh` と手元のファイルのアダプタで差し替える | 実際の GitHub に書かずに通しで試せる |
-| 配布 | タグで GitHub Releases に4ターゲット（Linux x86_64・macOS x86_64・macOS aarch64・Windows x86_64）のバイナリ（既存の release.yml と同じ形。外部の action はコミットで固定し、書き込みの権限は Releases を作るジョブだけに与える）。**release.yml を置いただけで、タグは打っていない。リリースするかは依頼者が決める** | 既存と同じ |
+| 配布 | タグで GitHub Releases に4ターゲット（Linux x86_64・macOS x86_64・macOS aarch64・Windows x86_64）のバイナリ（既存の release.yml と同じ形。外部の action はコミットで固定し、書き込みの権限は Releases を作るジョブだけに与える）。Releases は下書きで作り、公開は依頼者が手で行う。`SHA256SUMS` を添える。ビルドの前に、タグ（先頭の `v` を除く）と will-cli の版の一致を確かめる。同じタグの実行は1つずつ。同じタグでやり直すと、Releases が既にあるので失敗する（先に消す）。**限界**: Linux のバイナリは `ubuntu-latest` の glibc に結びつく。musl の静的なビルドと attestation はまだない。**release.yml を置いただけで、タグは打っていない。リリースするかは依頼者が決める** | 既存と同じ |
 
 ### 2.2 定期実行は本人がいなくても止まらないか（公式資料で確認した範囲）
 
@@ -70,6 +70,8 @@
 1. 見張り自身の Issue の作成（警告）や、本人以外の活動が「活動」に数えられるかを、実機で確かめる（下の手順）
 2. 数えられなければ、見張りが毎回 `workflows/{id}/enable` を呼ぶ（自己再有効化。まずこれを試す）。それでだめなら、外の第2の見張りから起こす（12章の1）
 3. いずれの場合も、止まったことは「不明」として扱い、発動しない側に倒れる（安全側。ただし遺言も動かない）
+
+keepalive（2 の自己再有効化）を後で action に足すときは、雛形の権限（いまは書き込みが `issues: write` だけ）と、それを強制するテスト（`workflow_template_can_write_issues_only_and_runs_one_at_a_time`）を、成り行きで広げず、意図して見直すこと。
 
 **実機で確かめる手順**: [docs/observation.md](observation.md) に、使い捨てリポ A〜E（対照・Actions が Issue を作る・自己再有効化・非公開・GitLab）の作り方、毎日記録する項目、結果の置き場（`kako-jun/will` の Issue）、結果ごとの次の手を書いた（2026-12-11。**まだ実行していない**。使い捨てリポを作る操作に権限が要るため、実行は依頼者が行う）。要点:
 - 使い捨ての公開リポ A・B・C と非公開 D、任意で GitLab の E を作り、毎時の `will tick` を置く。A は何もしない、B は Actions が Issue を作る、C は Actions が毎回 `enable` を呼ぶ
@@ -643,6 +645,7 @@ $ will execute --dry-run
 **手元（CI でも毎回）**
 - will-core の単体: WILL の読み取り（正常、未知キー、未知 action、壊れた期間、拡張の critical の有無、止血の順序の違反）／`evaluate` を表形式で（時刻は注入。境目の前後1秒、編集されたコメント、時刻ずれ、予告中の seq、警告中の書き換え）／SSHSIG は `ssh-keygen -Y sign` で作ったフィクスチャで、1バイトの改ざんで失敗すること
 - Platform の偽アダプタ（ファイルに置いた Issue・コメントの JSON）で `tick` と `status` を通しで動かす。GitHub の応答は実物から記録したものを使う
+- action.yml の bash（版の検査・tick の起動）は、テストが手順を取り出して、環境変数と一時ディレクトリ（置き場所・取り出したリポ・`$GITHUB_OUTPUT`・`$GITHUB_STEP_SUMMARY`）を与えて実際に動かす。文字列の一致で確かめるのは、SHA での固定・権限・スクリプトに式を埋め込まないこと・`if:` が手順の出力だけを見ること・キャッシュの読み出しと保存の分割など、構造に限る
 - CLI（assert_cmd + tempfile）: 各コマンドの終了コードと出力。`execute --dry-run` と警告・発動の文面は期待ファイルと比べる（文面の変更はレビューで目視）
 
 **プラットフォーム上の予行（時間を縮める）**
@@ -659,7 +662,7 @@ $ will execute --dry-run
 3. **WILL の書式の完成**（実装済み 2026-12-11。読み取りと検証・`will sign` の検査・短い dry-run の表示まで）: `[[owned]]` / `[[rented]]` / `[[stanch]]`（順序の検証）/ `[family]` / `[ext.*]`（critical）、秘密らしい文字列の検出、`human_digest`
 4. **行き先ごとの dry-run の文**（実装済み 2026-12-11。次の作業: snapshot の検査を `git archive HEAD` の展開に対して行い、HEAD のコミットそのものを検査する。外のコマンドは読み取り専用・上限つき・失敗は「未取得」「未検査」）: 継ぐ・公開（ファイル数、`gh` で Issue/PR 数、gitleaks を呼ぶ。無ければ「未検査」）・保存・緩める（git の履歴から他の貢献者を数える）・畳む、止血、お願い、法的な注意
 5. **WILL の書き換えの安全**（実装済み 2026-12-11。次の作業: ①見張りが確かめた有効な版の記録（最初の WILL の通知）を残して、通知していない版の書き換えも検出できるようにする ②2.2 の60日の実機観察を始める。手順は [observation.md](observation.md)、使い捨てリポを作る権限は依頼者）: seq の最大値（git の履歴から）、`change_cooldown`、変更の通知と差分
-6. **配布**（実装済み 2026-12-14。残り: ①別のリポのワークフローから `kako-jun/will@<SHA>` を実際に呼んで動くことの確認は未実施（使い捨てリポへの書き込みが要るので、依頼者に確かめてから） ②リリースするか（タグを打つか）は依頼者が決める）: `action.yml`（composite action）で利用者のワークフローを数行にする、CI での `uses: ./` の自己試験（ビルドと起動まで）、release.yml（置くだけ）、README の使い方
+6. **配布**（実装済み 2026-12-14。残り: ①別のリポのワークフローから `kako-jun/will@<SHA>` を実際に呼んで動くことの確認は未実施（使い捨てリポへの書き込みが要るので、依頼者に確かめてから） ②リリースするか（タグを打つか）は依頼者が決める）: `action.yml`（composite action）で利用者のワークフローを数行にする、CI での `uses: ./` の自己試験（ビルドと起動まで）、release.yml（置くだけ。下書き・SHA256SUMS・版の照合）、README の使い方。入れ子の呼び出しは支えない（2.1）
 7. **GitLab の境界**: trait の確認と偽アダプタのテスト、対応表の更新（実装はしない）
 
 本物の実行（次の版）は「緩める」の告知と LICENSE への追記から、環境 `will-execute` を通して始める。
