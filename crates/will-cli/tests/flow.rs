@@ -428,32 +428,9 @@ fn workflow_template_requires_a_pinned_version() {
             "{line}"
         );
     }
-    let script: String = action
-        .split_once("      run: |\n")
-        .unwrap()
-        .1
-        .lines()
-        .take_while(|l| l.starts_with("        "))
-        .map(|l| format!("{}\n", l.trim_start()))
-        .collect();
 
-    let dir = tempfile::tempdir().unwrap();
-    let output = dir.path().join("output");
-    let commit = "fedcba9876fedcba9876fedcba9876fedcba9876";
-    let run = |action_ref: &str, repository: &str, self_test: &str| {
-        let _ = fs::remove_file(&output);
-        let ok = Process::new("bash")
-            .args(["--noprofile", "--norc", "-c", &script])
-            .env("ACTION_REF", action_ref)
-            .env("REPOSITORY", repository)
-            .env("COMMIT", commit)
-            .env("SELF_TEST", self_test)
-            .env("GITHUB_OUTPUT", &output)
-            .status()
-            .unwrap()
-            .success();
-        ok.then(|| fs::read_to_string(&output).unwrap())
-    };
+    // 失敗したときに $GITHUB_OUTPUT へ何も書かないことは、run_source_step が確かめる
+    let run = run_source_step;
     let sha = "0123456789abcdef0123456789abcdef01234567";
     for (action_ref, repository) in [
         ("", "someone/notes"),
@@ -463,16 +440,17 @@ fn workflow_template_requires_a_pinned_version() {
         (&sha.to_uppercase(), "someone/notes"),
     ] {
         assert_eq!(run(action_ref, repository, "false"), None, "{action_ref}");
-        assert!(!output.exists());
     }
-    assert_eq!(
-        run(sha, "someone/notes", "false"),
-        Some(format!("sha={sha}\n"))
-    );
+    assert_eq!(run(sha, "someone/notes", "false"), passed(sha, "tick"));
     // 固定しない呼び出しは、kako-jun/will 自身の試験だけ
-    let local = Some(format!("sha={commit}\n"));
-    assert_eq!(run("", "kako-jun/will", "false"), local);
-    assert_eq!(run("", "kako-jun/will", "true"), local);
+    assert_eq!(
+        run("", "kako-jun/will", "false"),
+        passed(SELF_COMMIT, "tick")
+    );
+    assert_eq!(
+        run("", "kako-jun/will", "true"),
+        passed(SELF_COMMIT, "self-test")
+    );
     assert_eq!(run(sha, "someone/notes", "true"), None);
     assert_eq!(run(sha, "kako-jun/will", "true"), None);
 }
@@ -517,8 +495,18 @@ fn sign_shows_the_target_and_what_happens_to_it() {
 // ---- action の版の検査（配布） ----
 
 /// action.yml の最初の `run: |`（版を確かめる手順）を取り出して動かす。
-/// 通れば `$GITHUB_OUTPUT` に書かれた中身、失敗すれば None を返す。
+/// 通れば `$GITHUB_OUTPUT` に書かれた中身、失敗すれば None を返す。allow-short は "false"。
 fn run_source_step(action_ref: &str, repository: &str, self_test: &str) -> Option<String> {
+    run_source_step_with(action_ref, repository, self_test, "false").0
+}
+
+/// 版を確かめる手順を、allow-short も指定して動かす。`$GITHUB_OUTPUT` の中身（失敗なら None）と、標準エラーを返す。
+fn run_source_step_with(
+    action_ref: &str,
+    repository: &str,
+    self_test: &str,
+    allow_short: &str,
+) -> (Option<String>, String) {
     let action = include_str!("../../../action.yml");
     let script: String = action
         .split_once("      run: |\n")
@@ -531,21 +519,28 @@ fn run_source_step(action_ref: &str, repository: &str, self_test: &str) -> Optio
     assert!(script.contains("ACTION_REF"), "{script}");
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("output");
-    let ok = Process::new("bash")
+    let result = Process::new("bash")
         .args(["--noprofile", "--norc", "-c", &script])
         .env("ACTION_REF", action_ref)
         .env("REPOSITORY", repository)
         .env("COMMIT", SELF_COMMIT)
         .env("SELF_TEST", self_test)
+        .env("ALLOW_SHORT", allow_short)
         .env("GITHUB_OUTPUT", &output)
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success();
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    let ok = result.status.success();
     if !ok {
         assert!(!output.exists(), "失敗したのに出力がある: {action_ref:?}");
+        assert!(!stderr.is_empty(), "失敗の理由が出ていない: {action_ref:?}");
     }
-    ok.then(|| fs::read_to_string(&output).unwrap())
+    (ok.then(|| fs::read_to_string(&output).unwrap()), stderr)
+}
+
+/// 版を確かめる手順が通ったときの `$GITHUB_OUTPUT`（allow-short は "false"）。
+fn passed(sha: &str, mode: &str) -> Option<String> {
+    Some(format!("sha={sha}\nmode={mode}\nallow_short=false\n"))
 }
 
 /// 自己試験のときに使われる、いま試しているコミット（github.sha の代わり）。
@@ -558,7 +553,7 @@ fn action_accepts_only_exactly_forty_lowercase_hex_digits() {
     for ok in [sha, digits, "ffffffffffffffffffffffffffffffffffffffff"] {
         assert_eq!(
             run_source_step(ok, "someone/notes", "false"),
-            Some(format!("sha={ok}\n")),
+            passed(ok, "tick"),
             "{ok}"
         );
     }
@@ -598,9 +593,14 @@ fn action_accepts_only_exactly_forty_lowercase_hex_digits() {
 
 #[test]
 fn action_runs_unpinned_only_as_the_self_test_of_kako_jun_will() {
-    let local = Some(format!("sha={SELF_COMMIT}\n"));
-    assert_eq!(run_source_step("", "kako-jun/will", "false"), local);
-    assert_eq!(run_source_step("", "kako-jun/will", "true"), local);
+    assert_eq!(
+        run_source_step("", "kako-jun/will", "false"),
+        passed(SELF_COMMIT, "tick")
+    );
+    assert_eq!(
+        run_source_step("", "kako-jun/will", "true"),
+        passed(SELF_COMMIT, "self-test")
+    );
     // action_ref が空でも、別のリポ（フォークや似た名前）からは通さない
     for repository in [
         "",
@@ -640,26 +640,100 @@ fn self_test_fails_outside_the_self_test() {
         );
         assert_eq!(
             run_source_step(sha, repository, "false"),
-            Some(format!("sha={sha}\n"))
+            passed(sha, "tick")
         );
     }
     assert_eq!(run_source_step("", "someone/notes", "true"), None);
 }
 
-/// GitHub の式の `==` は文字列の大小を区別しない。action の `if: inputs.self-test == 'true'` は
-/// "TRUE" や "True" でも自己試験の側（tick を動かさない）に入るので、版の検査も同じ値を拒まなければならない。
+/// GitHub の式の `==` は文字列の大小を区別しないが、bash の `==` は区別する。
+/// 入力を式で比べると、"TRUE" が版の検査を「自己試験でない」として通り、式の if では自己試験の側に入って、
+/// tick が黙って飛ばされる。だから版の検査が入力を小文字にそろえて true / false のほかを止め、
+/// 以降の手順はその手順の出力（mode）だけで分かれる。
 #[test]
-#[ignore = "不具合: 版の検査は \"true\" だけを自己試験と見なし、TRUE 等は通る。式の if は大小を区別しないので tick が黙って飛ばされる"]
 fn self_test_in_other_spellings_also_fails_outside_the_self_test() {
     let action = include_str!("../../../action.yml");
-    assert!(action.contains("    - if: inputs.self-test == 'true'\n"));
-    assert!(action.contains("    - if: inputs.self-test != 'true'\n"));
+    assert!(action.contains("self_test_lc=\"${SELF_TEST,,}\"\n"));
+    assert!(action.contains("    - if: steps.source.outputs.mode == 'self-test'\n"));
+    assert!(action.contains("    - if: steps.source.outputs.mode == 'tick'\n"));
+    // 入力を式の if で比べる手順は無い
+    for line in action.lines().filter(|l| l.contains("if:")) {
+        assert!(!line.contains("inputs."), "{line}");
+    }
+
     let sha = "0123456789abcdef0123456789abcdef01234567";
-    for spelling in ["TRUE", "True", "tRuE"] {
+    // 固定した外部の呼び出しでは、どの書き方の true も自己試験として止める
+    for spelling in ["true", "TRUE", "True", "tRuE"] {
+        let (output, stderr) = run_source_step_with(sha, "someone/notes", spelling, "false");
+        assert_eq!(output, None, "{spelling}");
+        assert!(
+            stderr.contains("self-test は kako-jun/will 自身の試験"),
+            "{stderr}"
+        );
+    }
+    // false はどの書き方でも tick を動かす
+    for spelling in ["false", "FALSE", "False"] {
         assert_eq!(
             run_source_step(sha, "someone/notes", spelling),
-            None,
+            passed(sha, "tick"),
             "{spelling}"
+        );
+    }
+    // 自分の試験では、どの書き方の true も自己試験になる
+    for spelling in ["true", "TRUE", "True"] {
+        assert_eq!(
+            run_source_step("", "kako-jun/will", spelling),
+            passed(SELF_COMMIT, "self-test"),
+            "{spelling}"
+        );
+    }
+    // true / false のほかは、自分の試験でも外部の呼び出しでも止める
+    for bad in [
+        "", "yes", "no", "1", "0", "on", "true ", " true", "\"true\"", "true\n", "t",
+    ] {
+        for (action_ref, repository) in [(sha, "someone/notes"), ("", "kako-jun/will")] {
+            let (output, stderr) = run_source_step_with(action_ref, repository, bad, "false");
+            assert_eq!(output, None, "{bad:?}");
+            assert!(stderr.contains("self-test には"), "{bad:?}: {stderr}");
+        }
+    }
+}
+
+/// allow-short も、版を確かめる手順で小文字にそろえて true / false のほかを止める。
+/// tick の手順は、そろえた値（手順の出力）だけを環境変数で受ける。
+#[test]
+fn allow_short_is_normalized_and_other_values_fail() {
+    let action = include_str!("../../../action.yml");
+    assert!(action.contains("allow_short_lc=\"${ALLOW_SHORT,,}\"\n"));
+    assert!(action.contains("        ALLOW_SHORT: ${{ inputs.allow-short }}\n"));
+    assert!(action.contains("        WILL_ALLOW_SHORT: ${{ steps.source.outputs.allow_short }}\n"));
+    assert_eq!(action.matches("inputs.allow-short").count(), 1);
+
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let out = |value: &str| Some(format!("sha={sha}\nmode=tick\nallow_short={value}\n"));
+    for (spelling, value) in [
+        ("true", "true"),
+        ("TRUE", "true"),
+        ("True", "true"),
+        ("false", "false"),
+        ("FALSE", "false"),
+        ("False", "false"),
+    ] {
+        assert_eq!(
+            run_source_step_with(sha, "someone/notes", "false", spelling).0,
+            out(value),
+            "{spelling}"
+        );
+    }
+    for bad in ["", "yes", "no", "1", "0", "true ", " false", "t"] {
+        let (output, stderr) = run_source_step_with(sha, "someone/notes", "false", bad);
+        assert_eq!(output, None, "{bad:?}");
+        assert!(stderr.contains("allow-short には"), "{bad:?}: {stderr}");
+        // 自己試験でも、入力の誤りは止める
+        assert_eq!(
+            run_source_step_with("", "kako-jun/will", "true", bad).0,
+            None,
+            "{bad:?}"
         );
     }
 }
@@ -711,7 +785,7 @@ fn init_writes_a_version_that_the_action_accepts_or_warns() {
         );
         assert_eq!(
             run_source_step(rev, "someone/notes", "false"),
-            Some(format!("sha={build_sha}\n"))
+            passed(build_sha, "tick")
         );
     }
 }

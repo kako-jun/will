@@ -25,7 +25,7 @@ inputs:
 runs:
   using: composite
   steps:
-    # 版を確かめる。コミット SHA で固定していなければ失敗する
+    # 版と入力を確かめる。コミット SHA で固定していなければ失敗する。tick を動かすかもここで決める（mode）
     - id: source
       shell: bash
       run: |
@@ -41,17 +41,38 @@ runs:
           echo "uses: kako-jun/will@ の後ろに、kako-jun/will の40桁のコミット SHA を書いてください（タグや枝の名前では動きません）" >&2
           exit 1
         fi
-        if [[ "$SELF_TEST" == "true" && "$local_test" != "true" ]]; then
+        # 入力は小文字にそろえ、true か false のほかは止める。
+        # GitHub の式の == は大小を区別せず、bash は区別するので、以降の手順は式で入力を比べず、ここで決めた値だけを使う
+        self_test_lc="${SELF_TEST,,}"
+        if [[ "$self_test_lc" != "true" && "$self_test_lc" != "false" ]]; then
+          echo "self-test には \"true\" か \"false\" を書いてください（ほかの値や空では動きません）" >&2
+          exit 1
+        fi
+        allow_short_lc="${ALLOW_SHORT,,}"
+        if [[ "$allow_short_lc" != "true" && "$allow_short_lc" != "false" ]]; then
+          echo "allow-short には \"true\" か \"false\" を書いてください（ほかの値や空では動きません）" >&2
+          exit 1
+        fi
+        if [[ "$self_test_lc" == "true" && "$local_test" != "true" ]]; then
           echo "self-test は kako-jun/will 自身の試験（uses: ./）でだけ使えます" >&2
           exit 1
         fi
-        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        mode=tick
+        if [[ "$self_test_lc" == "true" ]]; then mode=self-test; fi
+        {
+          echo "sha=$sha"
+          echo "mode=$mode"
+          echo "allow_short=$allow_short_lc"
+        } >> "$GITHUB_OUTPUT"
       env:
         # 入力や文脈は環境変数で渡し、スクリプトに埋め込まない
+        # github.action_ref は composite action の run: の中に直接書くと空になる既知の不具合がある
+        # （actions/runner#2473）。手順の env: で受ければ値が入るので、ここで受ける
         ACTION_REF: ${{ github.action_ref }}
         REPOSITORY: ${{ github.repository }}
         COMMIT: ${{ github.sha }}
         SELF_TEST: ${{ inputs.self-test }}
+        ALLOW_SHORT: ${{ inputs.allow-short }}
     - id: cache
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
@@ -67,13 +88,13 @@ runs:
       run: |
         set -euo pipefail
         echo "$HOME/.will-action/bin" >> "$GITHUB_PATH"
-    - if: inputs.self-test == 'true'
+    - if: steps.source.outputs.mode == 'self-test'
       shell: bash
       run: |
         set -euo pipefail
         # ビルドと起動だけを確かめる。kako-jun/will 自身には WILL が無いので、tick は動かさない
         will --version
-    - if: inputs.self-test != 'true'
+    - if: steps.source.outputs.mode == 'tick'
       shell: bash
       run: |
         set -euo pipefail
@@ -85,5 +106,6 @@ runs:
       env:
         # github.token に固定する（入力で差し替えさせない）。別のトークンでは、見張りが開いた警告と認識できない
         GH_TOKEN: ${{ github.token }}
-        WILL_ALLOW_SHORT: ${{ inputs.allow-short }}
+        # 版を確かめる手順で、小文字にそろえて true か false だと確かめた値
+        WILL_ALLOW_SHORT: ${{ steps.source.outputs.allow_short }}
         AS_OF: ${{ inputs.as-of }}

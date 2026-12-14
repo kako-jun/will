@@ -1447,12 +1447,13 @@ fn the_last_step_gets_inputs_and_a_fixed_token_only_through_the_environment() {
         assert!(!script.contains("${{"), "{script}");
     }
     assert!(scripts.last().unwrap().contains("will \"${args[@]}\""));
-    assert!(action.contains("    - if: inputs.self-test != 'true'\n"));
+    // tick を動かすかは、版を確かめる手順の出力で決める（入力を式で比べない）
+    assert!(action.contains("    - if: steps.source.outputs.mode == 'tick'\n"));
     assert_eq!(
         last_step_env(),
         [
             "GH_TOKEN: ${{ github.token }}",
-            "WILL_ALLOW_SHORT: ${{ inputs.allow-short }}",
+            "WILL_ALLOW_SHORT: ${{ steps.source.outputs.allow_short }}",
             "AS_OF: ${{ inputs.as-of }}",
         ]
     );
