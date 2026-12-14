@@ -157,7 +157,7 @@ pub fn init(platform: &dyn Platform, repo: &str, key: Option<PathBuf>) -> Result
             say!("  注意: この will はビルド元の版が分からないため、ワークフローの uses: が {UNPINNED} のままです。unpinned.lock を、kako-jun/will の main にある40桁のコミット SHA に書き換えるまで、見張りは失敗します");
         } else {
             say!("  見張りが使う版: kako-jun/will の {BUILD_SHA}");
-            say!("  この SHA が kako-jun/will の main にあることを確かめてください: https://github.com/kako-jun/will/commit/{BUILD_SHA} を開き、どの枝にも属さないという表示が出ないこと（フォークや手元だけのコミットでも、GitHub は uses: を解決します）");
+            say!("  この SHA が kako-jun/will の main にあることを確かめてください（フォークや手元だけのコミットでも、GitHub は uses: を解決します）: https://api.github.com/repos/kako-jun/will/compare/{BUILD_SHA}...main を開き、status が identical か ahead（main がこの SHA を含む）であること。behind・diverged・見つからない（404）なら main にありません");
         }
     } else {
         say!("  見張り: .github/workflows/{WORKFLOW_FILE} は既にあるので、変えていません");

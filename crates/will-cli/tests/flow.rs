@@ -516,6 +516,11 @@ impl Source<'_> {
 
     /// `$GITHUB_STEP_SUMMARY` を与えて動かす。
     fn exec(&self, summary: Option<&Path>) -> Ran {
+        self.exec_with(summary, &[])
+    }
+
+    /// ほかの環境変数（ランナーの ImageOS など）も与えて動かす。
+    fn exec_with(&self, summary: Option<&Path>, extra: &[(&str, &str)]) -> Ran {
         let script = source_script();
         assert!(script.contains("ACTION_PATH"), "{script}");
         assert!(!script.contains("ACTION_REF"), "{script}");
@@ -538,6 +543,7 @@ impl Source<'_> {
         if let Some(summary) = summary {
             command.env("GITHUB_STEP_SUMMARY", summary);
         }
+        command.envs(extra.iter().copied());
         let result = command.output().unwrap();
         let stdout = String::from_utf8(result.stdout).unwrap();
         let stderr = String::from_utf8(result.stderr).unwrap();
@@ -592,9 +598,11 @@ fn local_with(path: &str, self_test: &str, allow_short: &str) -> Ran {
     .run()
 }
 
-/// 版を確かめる手順が通ったときの `$GITHUB_OUTPUT`（allow-short は "false"）。
+/// 版を確かめる手順が通ったときの `$GITHUB_OUTPUT`（allow-short は "false"、ImageOS は無し）。
 fn passed(sha: &str, mode: &str) -> Option<String> {
-    Some(format!("sha={sha}\nmode={mode}\nallow_short=false\n"))
+    Some(format!(
+        "sha={sha}\nmode={mode}\nallow_short=false\nimage=unknown\n"
+    ))
 }
 
 /// uses: ./ で取り出したリポの代わり。コミットを2つ作り、1つ目を取り出す
@@ -754,6 +762,48 @@ fn action_reads_the_version_only_from_its_path() {
     assert_eq!(at(other, &installed(sha)).output, passed(sha, "tick"));
 }
 
+/// ランナーのイメージ（ImageOS）をキャッシュのキーのために出す。安全な文字のほかは unknown にする。
+#[test]
+fn the_runner_image_is_passed_on_only_in_safe_characters() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let path = installed(sha);
+    let source = Source {
+        action_ref: "",
+        action_path: &path,
+        workspace: OUTSIDE,
+        self_test: "false",
+        allow_short: "false",
+    };
+    let image = |value: &str| {
+        let output = source
+            .exec_with(None, &[("ImageOS", value)])
+            .output
+            .unwrap();
+        output
+            .lines()
+            .find_map(|l| l.strip_prefix("image="))
+            .unwrap()
+            .to_string()
+    };
+    for ok in ["ubuntu24", "ubuntu22", "win25", "macos15", "a.b_c-1"] {
+        assert_eq!(image(ok), ok);
+    }
+    for bad in [
+        "",
+        "ubuntu 24",
+        "ubuntu24\nsha=x",
+        "ubuntu24\n",
+        "a/b",
+        "$(touch pwned)",
+        "x}",
+        "ubuntu24 ",
+    ] {
+        assert_eq!(image(bad), "unknown", "{bad:?}");
+    }
+    // 無ければ unknown
+    assert_eq!(source.run().output, passed(sha, "tick"));
+}
+
 /// uses: ./ かどうかは、置き場所が作業場所と同じディレクトリか（-ef）で決める。リポの名前には頼らない。
 /// 版は github.sha ではなく、取り出したコミット（ビルドするもの）にする。
 #[test]
@@ -889,7 +939,11 @@ fn self_test_in_other_spellings_also_fails_outside_the_self_test() {
 #[test]
 fn allow_short_is_normalized_and_other_values_fail() {
     let sha = "0123456789abcdef0123456789abcdef01234567";
-    let out = |value: &str| Some(format!("sha={sha}\nmode=tick\nallow_short={value}\n"));
+    let out = |value: &str| {
+        Some(format!(
+            "sha={sha}\nmode=tick\nallow_short={value}\nimage=unknown\n"
+        ))
+    };
     for (spelling, value) in [
         ("true", "true"),
         ("TRUE", "true"),
@@ -998,7 +1052,7 @@ fn action_steps_branch_only_on_step_outputs() {
 }
 
 /// actions/cache はジョブが成功したときにしか保存しない。tick が失敗で終わっても毎回ビルドし直さないように、
-/// 読み出しと保存を分け、ビルドの直後に同じキーと場所で保存する。キーには OS と CPU と版を入れる。
+/// 読み出しと保存を分け、ビルドの直後に同じキーと場所で保存する。キーには OS と CPU とイメージと版を入れる。
 /// 版を確かめる置き場所と、ビルドするソースの置き場所は同じ式から受ける。
 #[test]
 fn action_caches_the_build_even_when_tick_fails() {
@@ -1021,7 +1075,10 @@ fn action_caches_the_build_even_when_tick_fails() {
     assert!(steps[restore].starts_with("id: cache\n"));
     let miss = "if: steps.cache.outputs.cache-hit != 'true'\n";
     assert!(steps[build].starts_with(miss), "{}", steps[build]);
-    assert!(steps[save].starts_with(miss), "{}", steps[save]);
+    // will 自身の試験（self-test）では保存しない
+    let save_if =
+        "if: steps.cache.outputs.cache-hit != 'true' && steps.source.outputs.mode == 'tick'\n";
+    assert!(steps[save].starts_with(save_if), "{}", steps[save]);
     // 読み出しと保存は同じコミットの actions/cache のサブパス
     let pin = |step: &str| {
         step.split_once('@')
@@ -1043,10 +1100,11 @@ fn action_caches_the_build_even_when_tick_fails() {
     };
     assert_eq!(value(steps[restore], "key:"), value(steps[save], "key:"));
     assert_eq!(value(steps[restore], "path:"), value(steps[save], "path:"));
-    let key = value(steps[restore], "key:");
-    for part in ["runner.os", "runner.arch", "steps.source.outputs.sha"] {
-        assert!(key.contains(part), "{key}");
-    }
+    // キーには OS・CPU・イメージ（新しい glibc のビルドを古いイメージで使わない）・版を入れる
+    assert_eq!(
+        value(steps[restore], "key:"),
+        "will-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.image }}-${{ steps.source.outputs.sha }}"
+    );
     // 版を確かめる手順とビルドの手順は、同じ式から置き場所を受け、ビルドはそこを使う
     let path_env = "ACTION_PATH: ${{ github.action_path }}";
     assert!(steps[source].contains(path_env));
@@ -1101,14 +1159,19 @@ fn init_writes_a_version_that_the_action_accepts_or_warns() {
         assert_eq!(pinned(rev, "false"), None);
     } else {
         assert_eq!(rev, build_sha);
-        // その SHA が kako-jun/will の main にあることを、コミットのページで確かめるよう案内する
+        // その SHA が kako-jun/will の main にあることを、compare（main が含むか）で確かめるよう案内する。
+        // コミットのページの「どの枝にも属さない」は、どれかの枝にあることしか示さないので使わない
         assert!(
             stdout.contains(&format!(
-                "https://github.com/kako-jun/will/commit/{build_sha}"
+                "https://api.github.com/repos/kako-jun/will/compare/{build_sha}...main"
             )),
             "{stdout}"
         );
-        assert!(stdout.contains("main"), "{stdout}");
+        for word in ["identical", "ahead", "diverged"] {
+            assert!(stdout.contains(word), "{stdout}");
+        }
+        assert!(!stdout.contains("/commit/"), "{stdout}");
+        assert!(!stdout.contains("どの枝にも属さない"), "{stdout}");
         assert_eq!(pinned(rev, "false"), passed(build_sha, "tick"));
     }
 }

@@ -167,7 +167,7 @@ jobs:
           allow-short: "false"
 ```
 
-action は、固定したコミットにある自分自身のソースから will をビルドし（初回だけ。2回目からは Actions のキャッシュを使います。キャッシュのキーは、ランナーの OS・CPU・コミット SHA です）、毎時 `will tick` を動かします。権限は `contents: read` と `issues: write` だけで、同時に走るのは1つです。決めた版は、ログとジョブの要約に「will の版」として出ます。
+action は、固定したコミットにある自分自身のソースから will をビルドし（初回だけ。2回目からは Actions のキャッシュを使います。キャッシュのキーは、ランナーの OS・CPU・イメージ（`ImageOS`。新しい glibc のイメージで作ったビルドを古いイメージで使わないため）・コミット SHA です）、毎時 `will tick` を動かします。権限は `contents: read` と `issues: write` だけで、同時に走るのは1つです。決めた版は、ログとジョブの要約に「will の版」として出ます。
 
 **動かせるランナー**: GitHub が用意する `ubuntu-latest`（上の形のまま）です。action は bash 4 以上と、Rust（cargo）を使います。GitHub の Ubuntu のランナーには、どちらも最初から入っています。自分で用意したランナー（self-hosted）の macOS（bash 3.2）と、Windows のランナーでは確かめていません。
 
@@ -184,7 +184,7 @@ action は、固定したコミットにある自分自身のソースから wil
 
 **版に `github.action_ref` は使いません。** composite action の中では、`github.action_ref` が空になったり、別の composite action の中から呼んだ（入れ子の）ときに外側の action の版になったりする既知の不具合があります（[actions/runner#2473](https://github.com/actions/runner/issues/2473)・[#2525](https://github.com/actions/runner/issues/2525)）。そのため、ビルドに使うのと同じ置き場所から版を読みます。入れ子で呼んでも、置き場所は内側の `kako-jun/will` 自身のものなので、確かめる版とビルドするソースはずれません（ただし、入れ子の呼び出しも含め、別のリポから実際に呼んで動くことは、まだ確かめていません）。
 
-**その SHA が kako-jun/will のものかを確かめてください。** GitHub は、フォークにだけあるコミットの SHA でも `uses: kako-jun/will@<SHA>` を解決します（フォークの持ち主が書いたコードが、kako-jun/will の名前で動きます）。手で書くときも、`will init` が書いたときも、`https://github.com/kako-jun/will/commit/<SHA>` を開き、このコミットがこのリポのどの枝にも属さない（フォークのものかもしれない）という表示が出ないこと、つまり main にあることを確かめてください。
+**その SHA が kako-jun/will のものかを確かめてください。** GitHub は、フォークにだけあるコミットの SHA でも `uses: kako-jun/will@<SHA>` を解決します（フォークの持ち主が書いたコードが、kako-jun/will の名前で動きます）。手で書くときも、`will init` が書いたときも、`https://api.github.com/repos/kako-jun/will/compare/<SHA>...main` を開き（`gh api repos/kako-jun/will/compare/<SHA>...main --jq .status` でも同じです）、`status` が `identical` か `ahead`（main がその SHA を含む）であることを確かめてください。`behind`・`diverged`・見つからない（404）なら、main のコミットではありません。コミットのページに「このリポのどの枝にも属さない」と出ないことは、どれかの枝にあることしか示さず、main にあることの確かめにはなりません。
 
 `will init` は既にあるワークフローを書き換えません。以前の版を置いたリポ（`issues: read` のもの、`WILL_REV` を書く形のもの）では、`.github/workflows/will.yml` を消してから新しい版の `will init` をやり直すか、上の形に直してください。
 

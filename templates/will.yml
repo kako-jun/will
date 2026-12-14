@@ -32,8 +32,10 @@ jobs:
       # （unpinned.lock は git の枝やタグの名前になれない値で、決して解決されない）。
       # タグや枝の名前では動かない（action が失敗させる）。kako-jun/will は小文字のまま書く。
       # このコミットのコードがあなたのリポで動くので、変えるときは中身を確かめること。
-      # フォークにだけあるコミットの SHA でも GitHub は解決するので、
-      # https://github.com/kako-jun/will/commit/<SHA> を開き、どの枝にも属さないという表示が出ないことを確かめる。
+      # フォークにだけあるコミットの SHA でも GitHub は解決するので、その SHA が main にあることを確かめる。
+      # https://api.github.com/repos/kako-jun/will/compare/<SHA>...main を開き（gh api repos/kako-jun/will/compare/<SHA>...main --jq .status でもよい）、
+      # status が identical か ahead（main がその SHA を含む）であること。behind・diverged・見つからない（404）なら main にない。
+      # （コミットのページに「どの枝にも属さない」と出ないことは、どれかの枝にあるというだけで、main にあることの確かめにならない）
       # トークンは action の中で github.token に固定している（別のトークンでは、見張りが開いた警告と認識できない）。
       - uses: kako-jun/will@unpinned.lock
         with:

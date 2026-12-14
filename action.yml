@@ -53,6 +53,10 @@ runs:
           echo "この action の置き場所（$ACTION_PATH）から、固定した版を読めませんでした。ワークフローには uses: kako-jun/will@<40桁のコミット SHA> と書いてください。タグや枝の名前では動きません。kako-jun/will は小文字のまま書いてください（Kako-Jun/will のように大文字が混ざっても動きません）" >&2
           exit 1
         fi
+        # キャッシュのキーに入れるランナーのイメージ（ubuntu24 など）。新しい glibc のイメージで作ったビルドを、
+        # 古いイメージで読み出さないようにする。安全な文字だけのときに使い、ほかは unknown にする
+        image="${ImageOS:-unknown}"
+        if [[ ! "$image" =~ ^[A-Za-z0-9._-]+$ ]]; then image=unknown; fi
         # 入力は小文字にそろえ、true か false のほかは止める。
         # GitHub の式の == は大小を区別せず、bash は区別するので、以降の手順は式で入力を比べず、ここで決めた値だけを使う
         self_test_lc="${SELF_TEST,,}"
@@ -80,6 +84,7 @@ runs:
           echo "sha=$sha"
           echo "mode=$mode"
           echo "allow_short=$allow_short_lc"
+          echo "image=$image"
         } >> "$GITHUB_OUTPUT"
         # 決めた版と動かし方を、ログとジョブの要約に残す（sha は40桁の16進、mode は決まった語だけ）
         echo "will の版: kako-jun/will@$sha（mode: $mode）"
@@ -94,12 +99,13 @@ runs:
         SELF_TEST: ${{ inputs.self-test }}
         ALLOW_SHORT: ${{ inputs.allow-short }}
     # actions/cache は、ジョブが成功したときにしか保存しない。tick は「不明」などで失敗で終わるので、
-    # 読み出しと保存を分け、ビルドが通った直後に保存する（キーと場所は両方で同じ）
+    # 読み出しと保存を分け、ビルドが通った直後に保存する（キーと場所は両方で同じ）。
+    # キーは OS・CPU・イメージ・版
     - id: cache
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ~/.will-action/bin
-        key: will-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.sha }}
+        key: will-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.image }}-${{ steps.source.outputs.sha }}
     - if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
@@ -109,11 +115,12 @@ runs:
       env:
         # 版を確かめる手順と同じ式。確かめた置き場所のソースをビルドする
         ACTION_PATH: ${{ github.action_path }}
-    - if: steps.cache.outputs.cache-hit != 'true'
+    # will 自身の試験（self-test）では保存しない（利用者の見張りのためのキャッシュだけを残す）
+    - if: steps.cache.outputs.cache-hit != 'true' && steps.source.outputs.mode == 'tick'
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ~/.will-action/bin
-        key: will-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.sha }}
+        key: will-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.image }}-${{ steps.source.outputs.sha }}
     - shell: bash
       run: |
         set -euo pipefail
