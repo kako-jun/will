@@ -1424,3 +1424,88 @@ fn a_notice_that_keeps_being_edited_stops_after_a_few_and_becomes_unknown() {
         .stdout(contains("状態: 不明"));
     assert_eq!(s.writes().len(), before, "もう通知を開かない");
 }
+
+/// action の最後の手順（tick）の `env:` の行を取り出す。
+fn last_step_env() -> Vec<String> {
+    let action = include_str!("../../../action.yml");
+    let last = action.rsplit_once("    - if: ").unwrap().1;
+    let env = last.split_once("      env:\n").unwrap().1;
+    env.lines()
+        .take_while(|l| l.starts_with("        "))
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.starts_with('#'))
+        .collect()
+}
+
+#[test]
+fn the_last_step_gets_inputs_and_a_fixed_token_only_through_the_environment() {
+    let action = include_str!("../../../action.yml");
+    // スクリプトには式を埋め込まない
+    let scripts = template_scripts();
+    assert!(scripts.len() >= 4);
+    for script in &scripts {
+        assert!(!script.contains("${{"), "{script}");
+    }
+    assert!(scripts.last().unwrap().contains("will \"${args[@]}\""));
+    assert!(action.contains("    - if: inputs.self-test != 'true'\n"));
+    assert_eq!(
+        last_step_env(),
+        [
+            "GH_TOKEN: ${{ github.token }}",
+            "WILL_ALLOW_SHORT: ${{ inputs.allow-short }}",
+            "AS_OF: ${{ inputs.as-of }}",
+        ]
+    );
+    // トークンの入力は無く、GH_TOKEN は1か所で github.token に固定
+    let inputs = action
+        .split_once("\ninputs:\n")
+        .unwrap()
+        .1
+        .split_once("\nruns:\n")
+        .unwrap()
+        .0;
+    let names: Vec<&str> = inputs
+        .lines()
+        .filter_map(|l| l.strip_prefix("  "))
+        .filter(|l| !l.starts_with(' ') && !l.starts_with('#'))
+        .filter_map(|l| l.strip_suffix(':'))
+        .collect();
+    assert_eq!(names, ["as-of", "allow-short", "self-test"]);
+    assert_eq!(action.matches("GH_TOKEN").count(), 1);
+    assert!(!action.to_lowercase().contains("inputs.token"));
+    assert!(!action.contains("secrets."));
+
+    // as-of と allow-short は、両方あっても1つずつの引数になる
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("will");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nfor a in \"$@\"; do printf '<%s>' \"$a\"; done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Process::new("bash")
+        .args(["--noprofile", "--norc", "-c", scripts.last().unwrap()])
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .env("WILL_ALLOW_SHORT", "true")
+        .env("AS_OF", "2027-02-15T00:00:00Z --x")
+        .env("GH_TOKEN", "secret-token")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "<tick><--allow-short><--as-of=2027-02-15T00:00:00Z --x>"
+    );
+    // 環境変数が無いときは set -u で失敗する（入力を取りこぼして素通りしない）
+    let status = Process::new("bash")
+        .args(["--noprofile", "--norc", "-c", scripts.last().unwrap()])
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .env_remove("WILL_ALLOW_SHORT")
+        .env_remove("AS_OF")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success());
+}
