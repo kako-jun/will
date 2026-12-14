@@ -651,8 +651,307 @@ fn workflow_template_can_write_issues_only_and_runs_one_at_a_time() {
     assert!(template.contains("permissions:\n  contents: read\n  issues: write\n\n"));
     assert_eq!(template.matches(": write").count(), 1);
     assert!(template.contains("concurrency:\n  group: will-tick\n  cancel-in-progress: false\n"));
-    assert!(template.contains("WILL_ALLOW_SHORT: \"false\""));
-    // 入力はスクリプトに埋め込まず、環境変数で渡す
+    assert!(template.contains("allow-short: \"false\""));
+    // 入力は action に渡すだけ。action の中で環境変数として渡し、スクリプトに埋め込まない
     assert_eq!(template.matches("${{ inputs.").count(), 1);
-    assert!(template.contains("AS_OF: ${{ inputs.as_of }}"));
+    assert!(template.contains("as-of: ${{ inputs.as_of }}"));
+    let action = include_str!("../../../action.yml");
+    assert!(action.contains("AS_OF: ${{ inputs.as-of }}"));
+    assert!(action.contains("GH_TOKEN: ${{ github.token }}"));
+}
+
+/// `uses:` の値を、ファイルごとに取り出す（`- uses:` と `uses:` の両方）。
+fn uses_values(file: &str) -> Vec<&str> {
+    file.lines()
+        .map(|l| l.trim_start().trim_start_matches("- "))
+        .filter_map(|l| l.strip_prefix("uses:"))
+        .map(str::trim)
+        .collect()
+}
+
+#[test]
+fn every_external_action_is_pinned_to_a_commit() {
+    let files = [
+        ("action.yml", include_str!("../../../action.yml")),
+        ("ci.yml", include_str!("../../../.github/workflows/ci.yml")),
+        (
+            "release.yml",
+            include_str!("../../../.github/workflows/release.yml"),
+        ),
+    ];
+    for (name, file) in files {
+        let uses = uses_values(file);
+        // 読み取りの取りこぼしで素通りしないように、少なくとも1つはある
+        assert!(!uses.is_empty(), "{name}");
+        // 取り出せなかった uses: は、注釈か、スクリプトの echo か、入力の説明（description:）の中だけ
+        for line in file.lines().filter(|l| l.contains("uses:")) {
+            let before = line.split_once("uses:").unwrap().0;
+            let step = before.trim_start().trim_start_matches("- ").is_empty();
+            let text = line.trim_start();
+            assert!(
+                step || before.contains('#')
+                    || text.starts_with("echo ")
+                    || text.starts_with("description: "),
+                "{name}: {line}"
+            );
+        }
+        for value in uses {
+            if value == "./" {
+                continue;
+            }
+            let (action, rest) = value
+                .split_once('@')
+                .unwrap_or_else(|| panic!("{name}: {value}"));
+            assert!(
+                !action.is_empty() && !action.starts_with('.'),
+                "{name}: {value}"
+            );
+            // 後ろは空か、版の注釈（# v4.4.0 など）だけ
+            let (sha, comment) = rest.split_once(' ').unwrap_or((rest, ""));
+            assert!(
+                sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "{name}: {value}"
+            );
+            assert!(
+                comment.is_empty() || comment.starts_with("# "),
+                "{name}: {value}"
+            );
+        }
+    }
+    // 雛形の uses: は自分の action の1行だけ（版は init が書き込む）
+    let template = include_str!("../../../templates/will.yml");
+    assert_eq!(uses_values(template), ["kako-jun/will@unpinned.lock"]);
+    assert_eq!(template.matches("uses:").count(), 1);
+}
+
+/// `jobs:` の下の各ジョブの、名前と本文。
+fn jobs(workflow: &str) -> Vec<(&str, String)> {
+    let body = workflow.split_once("\njobs:\n").unwrap().1;
+    let mut jobs: Vec<(&str, String)> = Vec::new();
+    for line in body.lines() {
+        if let Some(name) = line
+            .strip_prefix("  ")
+            .filter(|l| !l.starts_with(' ') && !l.starts_with('#'))
+            .and_then(|l| l.strip_suffix(':'))
+        {
+            jobs.push((name, String::new()));
+        } else if let Some((_, text)) = jobs.last_mut() {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    jobs
+}
+
+#[test]
+fn release_can_write_contents_only_in_the_job_that_publishes() {
+    let release = include_str!("../../../.github/workflows/release.yml");
+    let (head, _) = release.split_once("\njobs:\n").unwrap();
+    // 既定は読み取りだけ
+    assert!(
+        head.contains("\npermissions:\n  contents: read\n"),
+        "{head}"
+    );
+    assert!(!head.contains(": write"));
+    assert_eq!(release.matches(": write").count(), 1);
+    assert_eq!(release.matches("write").count(), 1);
+
+    let jobs = jobs(release);
+    let names: Vec<&str> = jobs.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, ["version", "build", "release"]);
+    for (name, text) in &jobs {
+        if text.contains("gh release create") {
+            assert_eq!(*name, "release");
+            assert!(
+                text.contains("    permissions:\n      contents: write\n"),
+                "{text}"
+            );
+            assert_eq!(text.matches("permissions:").count(), 1);
+        } else {
+            assert!(!text.contains("permissions:"), "{name}");
+            assert!(!text.contains("write"), "{name}");
+        }
+    }
+    // タグで動き、4ターゲットを出す
+    assert!(release.contains("on:\n  push:\n    tags:\n      - \"v*\"\n"));
+    let targets: Vec<&str> = release
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("target: "))
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            "x86_64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc"
+        ]
+    );
+
+    // 版の照合が通ってからビルドし、Releases は下書きで作って SHA256SUMS を添える。同じタグの実行は1つずつ
+    let job = |name: &str| jobs.iter().find(|(n, _)| *n == name).unwrap().1.clone();
+    assert!(job("build").contains("    needs: version\n"));
+    assert!(job("release").contains("    needs: build\n"));
+    let publish = job("release");
+    let create = publish
+        .lines()
+        .find(|l| l.contains("gh release create"))
+        .unwrap();
+    assert!(create.contains(" --draft"), "{create}");
+    assert!(publish.contains("sha256sum"));
+    assert!(publish.contains("SHA256SUMS"));
+    assert!(!release.contains("--publish") && !release.contains("draft=false"));
+    let (_, concurrency) = head.split_once("\nconcurrency:\n").unwrap();
+    assert!(
+        concurrency.starts_with("  group: release-${{ inputs.tag || github.ref_name }}\n"),
+        "{concurrency}"
+    );
+
+    // ci.yml は書き込みを持たない
+    let ci = include_str!("../../../.github/workflows/ci.yml");
+    assert!(ci.contains("\npermissions:\n  contents: read\n"));
+    assert!(!ci.contains("write"));
+}
+
+/// release.yml の `version` ジョブの bash を、この crate で実際に動かす。
+/// タグ（先頭の v を除く）が will-cli の版と同じときだけ通る。
+#[test]
+fn release_checks_that_the_tag_matches_the_crate_version() {
+    let release = include_str!("../../../.github/workflows/release.yml");
+    let job = jobs(release)
+        .into_iter()
+        .find(|(n, _)| *n == "version")
+        .unwrap()
+        .1;
+    let script: String = job
+        .split_once("      - run: |\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("          "))
+        .map(|l| format!("{}\n", l.strip_prefix("          ").unwrap_or("")))
+        .collect();
+    assert!(script.contains("TAG"), "{script}");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let run = |tag: &str| {
+        let out = Process::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .current_dir(&root)
+            .env("TAG", tag)
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(run(&format!("v{version}")).0);
+    for tag in [
+        version.to_string(),
+        format!("v{version}.1"),
+        format!("vv{version}"),
+        format!("V{version}"),
+        "v9999.0.0".to_string(),
+        String::new(),
+    ] {
+        let (ok, stderr) = run(&tag);
+        assert!(!ok, "{tag}");
+        assert!(stderr.contains("will-cli の版"), "{tag}: {stderr}");
+    }
+}
+
+/// 下書きの Releases はタグを占めないので、やり直すと同じタグの下書きがもう1つできうる。
+/// Releases を作る手順より前に、同じタグの Releases（下書きを含む）があれば止める手順がある。
+/// その bash を偽の `gh` で実際に動かす。
+#[test]
+fn release_stops_before_creating_a_second_release_for_the_same_tag() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let release = include_str!("../../../.github/workflows/release.yml");
+    let publish = jobs(release)
+        .into_iter()
+        .find(|(n, _)| *n == "release")
+        .unwrap()
+        .1;
+    let steps: Vec<&str> = publish.split("\n      - ").collect();
+    let view: Vec<usize> = (0..steps.len())
+        .filter(|&i| steps[i].contains("gh release view"))
+        .collect();
+    let create: Vec<usize> = (0..steps.len())
+        .filter(|&i| steps[i].contains("gh release create"))
+        .collect();
+    assert_eq!(view.len(), 1, "{publish}");
+    assert_eq!(create.len(), 1, "{publish}");
+    // 確かめる手順は、作る手順の直前
+    assert_eq!(view[0] + 1, create[0], "{publish}");
+    let step = steps[view[0]];
+    // 作る手順と同じタグとトークンで確かめる
+    for line in [
+        "GH_TOKEN: ${{ github.token }}",
+        "TAG: ${{ inputs.tag || github.ref_name }}",
+    ] {
+        assert!(step.contains(line), "{step}");
+        assert!(steps[create[0]].contains(line), "{}", steps[create[0]]);
+    }
+    let script: String = step
+        .split_once("run: |\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("          "))
+        .map(|l| format!("{}\n", l.strip_prefix("          ").unwrap_or("")))
+        .collect();
+    assert!(!script.contains("${{"), "{script}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let gh = dir.path().join("gh");
+    fs::write(
+        &gh,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CALLS\"\nprintf '%s\\n' \"$OUT\" >&2\nexit \"$CODE\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let calls = dir.path().join("calls");
+    let run = |code: &str, out: &str| {
+        let result = Process::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .env("CALLS", &calls)
+            .env("CODE", code)
+            .env("OUT", out)
+            .env("TAG", "v0.1.0")
+            .env("GITHUB_REPOSITORY", "example/will")
+            .env("GH_TOKEN", "token")
+            .output()
+            .unwrap();
+        (
+            result.status.success(),
+            String::from_utf8(result.stderr).unwrap(),
+        )
+    };
+    // 既にある（下書きを含む）なら止める
+    let (ok, stderr) = run("0", "");
+    assert!(!ok);
+    assert!(
+        stderr.contains(
+            "Releases v0.1.0 が既にあります（下書きを含む）。消してからやり直してください"
+        ),
+        "{stderr}"
+    );
+    // 無いと分かったときだけ通る
+    let (ok, stderr) = run("1", "release not found");
+    assert!(ok, "{stderr}");
+    // 無いと確かめられなかった（ネットワーク・権限の失敗）なら止める
+    for out in [
+        "HTTP 401: Bad credentials",
+        "error connecting to api.github.com",
+        "",
+    ] {
+        let (ok, stderr) = run("1", out);
+        assert!(!ok, "{out}");
+        assert!(stderr.contains("確かめられませんでした"), "{out}: {stderr}");
+    }
+    // 呼ぶのは、そのタグとリポの view だけ
+    let calls = fs::read_to_string(&calls).unwrap();
+    assert!(calls
+        .lines()
+        .all(|l| l == "release view v0.1.0 --repo example/will --json tagName"));
 }

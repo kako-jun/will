@@ -1,0 +1,154 @@
+# will の見張り（試作）を動かす composite action。
+# 利用者のワークフローから `uses: kako-jun/will@<40桁のコミット SHA>` で呼ぶ（雛形は templates/will.yml）。
+# 固定したコミットにある、この action 自身のソースから will をビルドしてキャッシュし、`will tick` を動かす。
+# tick は WILL と脈を読んで状態を計算し、警告の Issue を開く・閉じる、
+# 発動（予行）をコメントする。何も消さず、渡さず、公開しない。
+name: will
+description: WILL と脈を読み、警告の Issue と発動（予行）の記録をそろえる（何も消さず、渡さず、公開しない）
+author: kako-jun
+
+inputs:
+  as-of:
+    description: この時刻（例 2027-02-15T00:00:00Z）に脈がないとして計算する。何も書かない
+    required: false
+    default: ""
+  allow-short:
+    description: 試すときだけ "true"。分単位の短い期間の WILL を読む
+    required: false
+    default: "false"
+  # トークンの入力は作らない。github.token に固定する（下の tick の手順を参照）
+  self-test:
+    description: "kako-jun/will 自身の試験（uses: ./）専用。ビルドと起動だけを確かめ、tick は動かさない"
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # 版と入力を確かめる。コミット SHA で固定していなければ失敗する。tick を動かすかもここで決める（mode）
+    - id: source
+      shell: bash
+      run: |
+        set -euo pipefail
+        # 版は、ランナーが実際に取り出してビルドに使う置き場所（github.action_path）だけから決める。
+        # github.action_ref は使わない。composite action の中では空になったり、入れ子の呼び出しで外側の action の版になったりする
+        # 既知の不具合がある（actions/runner#2473・#2525）。置き場所は、uses: kako-jun/will@<版> なら
+        # .../_actions/kako-jun/will/<uses: に書いたままの版> で、入れ子でも内側の action 自身の置き場所になる。
+        # Windows の \ は / にそろえ、末尾の / を1つだけ外す
+        normalized_path="${ACTION_PATH//\\//}"
+        normalized_path="${normalized_path%/}"
+        if [[ "$ACTION_PATH" -ef "$WORKSPACE" ]]; then
+          # uses: ./ で、取り出したリポ自身を呼んだとき（kako-jun/will 自身の試験）。
+          # いま取り出してあるコミットを使う（github.sha と違う版を取り出していても、ビルドするものと一致する）
+          if ! sha="$(git -C "$ACTION_PATH" rev-parse HEAD)" || [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "uses: ./ で呼ばれましたが、$ACTION_PATH のコミット SHA を git で読めませんでした" >&2
+            exit 1
+          fi
+          local_call=true
+        elif [[ "$normalized_path" =~ /_actions/kako-jun/will/([0-9a-f]{40})$ ]]; then
+          # 置き場所の最後の4つが、ちょうど _actions と kako-jun と will と、40桁の小文字の16進（大小を区別する）。
+          # ランナーは取得した action を必ず <作業の場所>/_actions/<持ち主>/<リポ>/<版> に置く
+          # （コンテナの中では /__w/_actions/...、Windows では D:\a\_actions\...）。
+          # 作業場所の中の写し（uses: ./vendor/kako-jun/will/<SHA> など）は通さない。
+          # これは書き間違い（タグ・枝・大文字）を止めるためのもので、同じ名前のディレクトリを
+          # 別の場所にわざと作って呼ぶことまでは止めない
+          sha="${BASH_REMATCH[1]}"
+          local_call=false
+        else
+          echo "この action の置き場所（$ACTION_PATH）から、固定した版を読めませんでした。ワークフローには uses: kako-jun/will@<40桁のコミット SHA> と書いてください。タグや枝の名前では動きません。kako-jun/will は小文字のまま書いてください（Kako-Jun/will のように大文字が混ざっても動きません）" >&2
+          exit 1
+        fi
+        # キャッシュのキーに入れるランナーのイメージ（ubuntu24 など）。新しい glibc のイメージで作ったビルドを、
+        # 古いイメージで読み出さないようにする。安全な文字だけのときに使い、ほかは unknown にする
+        image="${ImageOS:-unknown}"
+        if [[ ! "$image" =~ ^[A-Za-z0-9._-]+$ ]]; then image=unknown; fi
+        # 入力は小文字にそろえ、true か false のほかは止める。
+        # GitHub の式の == は大小を区別せず、bash は区別するので、以降の手順は式で入力を比べず、ここで決めた値だけを使う
+        self_test_lc="${SELF_TEST,,}"
+        if [[ "$self_test_lc" != "true" && "$self_test_lc" != "false" ]]; then
+          echo "self-test には \"true\" か \"false\" を書いてください（ほかの値や空では動きません）" >&2
+          exit 1
+        fi
+        allow_short_lc="${ALLOW_SHORT,,}"
+        if [[ "$allow_short_lc" != "true" && "$allow_short_lc" != "false" ]]; then
+          echo "allow-short には \"true\" か \"false\" を書いてください（ほかの値や空では動きません）" >&2
+          exit 1
+        fi
+        # uses: ./ は自己試験（ビルドと起動だけ）にだけ使い、自己試験は uses: ./ でだけ使う
+        if [[ "$local_call" == "true" && "$self_test_lc" != "true" ]]; then
+          echo "uses: ./ で呼ぶのは kako-jun/will 自身の試験だけです。self-test: \"true\" を書いてください（見張りは uses: kako-jun/will@<40桁のコミット SHA> で呼びます）" >&2
+          exit 1
+        fi
+        if [[ "$self_test_lc" == "true" && "$local_call" != "true" ]]; then
+          echo "self-test は kako-jun/will 自身の試験（uses: ./）でだけ使えます" >&2
+          exit 1
+        fi
+        mode=tick
+        if [[ "$self_test_lc" == "true" ]]; then mode=self-test; fi
+        {
+          echo "sha=$sha"
+          echo "mode=$mode"
+          echo "allow_short=$allow_short_lc"
+          echo "image=$image"
+        } >> "$GITHUB_OUTPUT"
+        # 決めた版と動かし方を、ログとジョブの要約に残す（sha は40桁の16進、mode は決まった語だけ）
+        echo "will の版: kako-jun/will@$sha（mode: $mode）"
+        if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+          printf '### will の版\n\n%skako-jun/will@%s%s（mode: %s）\n\n' '`' "$sha" '`' "$mode" >> "$GITHUB_STEP_SUMMARY"
+        fi
+      env:
+        # 入力や文脈は環境変数で渡し、スクリプトに埋め込まない
+        # この action の置き場所。版はここから読み、ビルドも同じ値を使う（ビルドの手順でも同じ式で受ける）
+        ACTION_PATH: ${{ github.action_path }}
+        WORKSPACE: ${{ github.workspace }}
+        SELF_TEST: ${{ inputs.self-test }}
+        ALLOW_SHORT: ${{ inputs.allow-short }}
+    # actions/cache は、ジョブが成功したときにしか保存しない。tick は「不明」などで失敗で終わるので、
+    # 読み出しと保存を分け、ビルドが通った直後に保存する（キーと場所は両方で同じ）。
+    # キーは OS・CPU・イメージ・版。will 自身の試験（self-test）では読み出しも保存もせず、毎回ビルドする
+    - id: cache
+      if: steps.source.outputs.mode == 'tick'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ~/.will-action/bin
+        key: will-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.image }}-${{ steps.source.outputs.sha }}
+    - if: steps.source.outputs.mode == 'self-test' || steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # 固定したコミットにある、この action 自身のソースからビルドする（依存は crates.io から、Cargo.lock の版）
+        cargo install --locked --path "$ACTION_PATH/crates/will-cli" --root "$HOME/.will-action" --target-dir "$RUNNER_TEMP/will-target"
+      env:
+        # 版を確かめる手順と同じ式。確かめた置き場所のソースをビルドする
+        ACTION_PATH: ${{ github.action_path }}
+    # will 自身の試験（self-test）では保存しない（利用者の見張りのためのキャッシュだけを残す）
+    - if: steps.cache.outputs.cache-hit != 'true' && steps.source.outputs.mode == 'tick'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ~/.will-action/bin
+        key: will-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.image }}-${{ steps.source.outputs.sha }}
+    - shell: bash
+      run: |
+        set -euo pipefail
+        echo "$HOME/.will-action/bin" >> "$GITHUB_PATH"
+    - if: steps.source.outputs.mode == 'self-test'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # ビルドと起動だけを確かめる。kako-jun/will 自身には WILL が無いので、tick は動かさない
+        will --version
+    - if: steps.source.outputs.mode == 'tick'
+      shell: bash
+      run: |
+        set -euo pipefail
+        args=(tick)
+        if [[ "$WILL_ALLOW_SHORT" == "true" ]]; then args+=(--allow-short); fi
+        # 入力は環境変数で渡し、スクリプトに埋め込まない
+        if [[ -n "$AS_OF" ]]; then args+=("--as-of=$AS_OF"); fi
+        will "${args[@]}"
+      env:
+        # github.token に固定する（入力で差し替えさせない）。別のトークンでは、見張りが開いた警告と認識できない
+        GH_TOKEN: ${{ github.token }}
+        # 版を確かめる手順で、小文字にそろえて true か false だと確かめた値
+        WILL_ALLOW_SHORT: ${{ steps.source.outputs.allow_short }}
+        AS_OF: ${{ inputs.as-of }}

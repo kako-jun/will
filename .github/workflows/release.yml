@@ -1,0 +1,148 @@
+# タグ（v で始まる）を push すると、4ターゲットの will と SHA256SUMS を、GitHub Releases の下書きに置く。
+# 下書きを公開するかは依頼者が決める（このワークフローは公開しない）。
+# 置いてあるだけで、タグはまだ打っていない。
+# 同じタグでやり直すと、その Releases（下書きを含む）が既にあるので、作る前に失敗する。やり直すときは、先に Releases を消す。
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "ビルドする既存のタグ（例 v0.1.0）"
+        required: true
+        type: string
+
+# 既定は読み取りだけ。書き込みは Releases を作るジョブにだけ与える
+permissions:
+  contents: read
+
+# 同じタグの実行は1つずつ（タグの push と手動実行が重なっても、Releases を2度作りに行かない）
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # ビルドの前に、タグ（先頭の v を除く）が will-cli の版（crates/will-cli/Cargo.toml）と同じかを確かめる
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          crate="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "will-cli") | .version')"
+          if [[ "$TAG" != v* || "${TAG#v}" != "$crate" ]]; then
+            echo "タグ $TAG が will-cli の版 $crate と合いません（タグは v と crates/will-cli/Cargo.toml の version をつないだもの。例 v$crate）" >&2
+            exit 1
+          fi
+          echo "タグ $TAG と will-cli の版 $crate が一致しました"
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            binary: will
+            asset_name: will-linux-x86_64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            binary: will
+            asset_name: will-macos-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            binary: will
+            asset_name: will-macos-aarch64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: will.exe
+            asset_name: will-windows-x86_64.exe
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # 手動実行でも、枝ではなくタグを取り出す
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+      - run: rustup target add "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - run: cargo build --release --locked -p will-cli --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - if: runner.os != 'Windows'
+        run: strip "target/$TARGET/release/$BINARY"
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+      - run: |
+          mkdir -p dist
+          cp "target/$TARGET/release/$BINARY" "dist/$ASSET_NAME"
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+          ASSET_NAME: ${{ matrix.asset_name }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}
+          if-no-files-found: error
+
+  release:
+    name: publish
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+      # 4つのバイナリのチェックサム。dist の中でファイル名だけを書く（sha256sum -c で確かめられる形）
+      - run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- will-* > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
+          cat SHA256SUMS
+      # 下書きの Releases はタグを占めないので、やり直すと同じタグの下書きがもう1つできうる。
+      # 作る前に、同じタグの Releases（下書きを含む。gh の release view は下書きも探す）があれば止める。
+      # 「無い」と確かめられなかったとき（ネットワークや権限の失敗）も止める
+      - run: |
+          set -euo pipefail
+          if found="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1)"; then
+            echo "Releases $TAG が既にあります（下書きを含む）。消してからやり直してください" >&2
+            exit 1
+          fi
+          if [[ "$found" != *"release not found"* ]]; then
+            echo "Releases $TAG が既にあるかを確かめられませんでした: $found" >&2
+            exit 1
+          fi
+          echo "Releases $TAG はまだありません"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+      # 外部の action を増やさず、ランナーにある gh で Releases の下書きを作る。公開は依頼者が手で行う。
+      # タグが無ければ失敗する
+      - run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}

@@ -10,7 +10,7 @@
 
 | コマンド | すること | 書き込むもの |
 |---|---|---|
-| `will init` | `WILL` の雛形と見張りのワークフローを作る（既にあれば変えない） | 手元の2ファイルと鍵の場所の設定。GitHub に Issue「will: pulse」 |
+| `will init` | `WILL` の雛形と見張りのワークフローを作る（既にあれば変えない）。ワークフローは、この will のビルド元のコミット SHA で固定した action `kako-jun/will` を呼ぶ数行です | 手元の2ファイルと鍵の場所の設定。GitHub に Issue「will: pulse」 |
 | `will sign` | 手元の `WILL` を読み、秘密らしい文字列があれば断り、SSH の Ed25519 鍵で署名する | 手元の `WILL` |
 | `will ping` | 署名つきの脈を送る | Issue「will: pulse」へのコメント1件 |
 | `will status` | 脈あり／警告／発動（予行）／不明を表示する | なし |
@@ -92,11 +92,17 @@
 - `conditions`・一般の告知 `notice`（書くと「解釈できない」になります）
 - `WILL` の中の秘密らしい文字列の検出は、既知の形と乱数らしい文字列だけです。**公開リポでは、署名の前に目で確かめてください**。人向けの文に家族の名前などを書いていないかは機械では分かりません
 - 書き換えの安全策の残り: 見張りが通知していない版（最初の `WILL` など）の履歴の書き換え（force push）は検出できません。鍵そのものを盗まれた場合は、本人が `change_cooldown` の間に気づかなければ防げません。署名者（`author`）の変更は、旧い鍵の脈がなければ効きません（下の「WILL の書き換えの安全」）
-- GitLab、Releases でのバイナリ配布、crates.io での公開
+- GitLab、crates.io での公開
+- Releases でのバイナリ配布（[.github/workflows/release.yml](.github/workflows/release.yml) を置いただけで、タグは打っていません。公開するかは依頼者が決めます）。release.yml の決まりと限界:
+  - タグ（`v` で始まる）を push すると、4ターゲットのバイナリと `SHA256SUMS`（`sha256sum -c SHA256SUMS` で確かめられる形）を、Releases の**下書き**に置きます。公開は依頼者が手で行います
+  - タグから先頭の `v` を除いたものが、`crates/will-cli/Cargo.toml` の `version` と違えば、ビルドの前に失敗します（例: 版が `0.0.1` ならタグは `v0.0.1`）
+  - 同じタグの Releases（下書きを含む）が既にあると、Releases を作る前に失敗します（下書きはタグを占めないので、`gh release view` で確かめてから作ります）。やり直すときは、先にその Releases を消してください
+  - Linux のバイナリは `ubuntu-latest` でビルドし、その glibc に結びつきます。それより古い glibc の Linux では動かないことがあります（その場合は `cargo install` でビルドしてください）。musl の静的なビルドと、ビルドの来歴の証明（attestation）はまだありません
 
 実際の GitHub で確かめたのは、`init`・`ping`・`status` と、公開リポでの見張りの手動実行（脈ありの判定まで）です。次はまだ確かめていません（試験は手元のファイルと偽の `gh` で行っています）。
 
 - 実際の GitHub で、警告の Issue を開く・記録する・閉じること、通知が届くこと
+- 別のリポのワークフローから action `kako-jun/will@<コミット SHA>` を呼んで動くこと。実際のランナーの置き場所から版を読めること（入れ子の呼び出しを含む）も、まだ確かめていません（試験は、will 自身の CI での `uses: ./` によるビルドと起動と、置き場所の形を与えて版の検査を動かすところまでです）
 - 定期実行（schedule）による起動
 - 公開リポで60日間活動がないと定期実行が止まる条件への対応（止まると何も判定されません）
 - 非公開リポの見張りは、Actions の利用枠や課金の設定しだいで動かないことがあります
@@ -126,21 +132,73 @@ $ will execute --dry-run
 
 判定に使うのは **既定ブランチの `WILL`** です。脈の時刻は GitHub が付けた時刻だけを信じます。脈のコメントを編集すると、その脈は数えません。
 
-見張りのワークフロー（[templates/will.yml](templates/will.yml)）は、固定した版の will をビルドして毎時 `will tick` を動かします。権限は `contents: read` と `issues: write` だけで、同時に走るのは1つです。手動実行の入力 `as_of` に時刻を入れると、何も書かずに計算だけします。
+### 見張りのワークフロー
 
-`will init` は既にあるワークフローを書き換えません。以前の版（`issues: read`）を置いたリポでは、`.github/workflows/will.yml` を消してから新しい版の `will init` をやり直すか、雛形と同じ内容に直してください。
+見張りは、リポ直下の [action.yml](action.yml)（composite action）です。利用者のリポには、この action を呼ぶ数行のワークフロー（[templates/will.yml](templates/will.yml)）を `.github/workflows/will.yml` として置きます。置き方は2つです。
 
-**取得元と危険**: ワークフローは https://github.com/kako-jun/will の `WILL_REV` のコミットのソースを取得し（依存は crates.io から、`Cargo.lock` の版）、あなたのリポのランナーでビルドして、上の権限のトークンを渡して実行します。そのコミットのコードを信頼することになります。非公開リポでは中身を読める権限です。`will init` は自分のビルド元の SHA を `WILL_REV` に書きます。分からないときは空のままで、40桁の SHA を書くまでワークフローは失敗します。版を上げるときは、差分を確かめてから SHA を書き換えてください。
+- `will init` に置かせる。`uses: kako-jun/will@` の後ろに、使った will のビルド元のコミット SHA を書き込みます
+- 手で書く。下の形をそのまま使い、`<40桁のコミット SHA>` を https://github.com/kako-jun/will の main にあるコミットの SHA にします
+
+```yaml
+name: will
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      as_of:
+        description: "この時刻に脈がないとして計算する。何も書かない"
+        required: false
+        default: ""
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: will-tick
+  cancel-in-progress: false
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: kako-jun/will@<40桁のコミット SHA>
+        with:
+          as-of: ${{ inputs.as_of }}
+          allow-short: "false"
+```
+
+action は、固定したコミットにある自分自身のソースから will をビルドし（初回だけ。2回目からは Actions のキャッシュを使います。キャッシュのキーは、ランナーの OS・CPU・イメージ（`ImageOS`。新しい glibc のイメージで作ったビルドを古いイメージで使わないため）・コミット SHA です）、毎時 `will tick` を動かします。権限は `contents: read` と `issues: write` だけで、同時に走るのは1つです。決めた版は、ログとジョブの要約に「will の版」として出ます。
+
+**動かせるランナー**: GitHub が用意する `ubuntu-latest`（上の形のまま）です。action は bash 4 以上と、Rust（cargo）を使います。GitHub の Ubuntu のランナーには、どちらも最初から入っています。自分で用意したランナー（self-hosted）の macOS（bash 3.2）と、Windows のランナーでは確かめていません。`container:` のジョブも確かめていません（コンテナの中には `ImageOS` が渡らないので、キャッシュのキーのイメージは `unknown` になります）。
+
+利用者が使う action の入力は2つです（もう1つの `self-test` は、will 自身の試験だけのものです）。
+
+| 入力 | 既定 | 内容 |
+|---|---|---|
+| `as-of` | 空 | 時刻（例 `2027-02-15T00:00:00Z`）を入れると、その時刻に脈がないとして計算だけをし、何も書きません。上の形では、手動実行の入力 `as_of` をそのまま渡しています |
+| `allow-short` | `"false"` | `"true"` のときだけ、分単位の短い期間の `WILL` を読みます（[試すとき](#短い期間で試す)だけ）。`"true"` か `"false"` のほか（`"yes"` や空など）を書くと、action は何もせずに失敗します（大文字・小文字は問いません） |
+
+トークンの入力はありません。action の中で `github.token` に固定しています。別のトークンでは、見張りが開いた警告の Issue を見張りのものと認識できないためです。
+
+**版はコミット SHA で固定します。** `uses: kako-jun/will@` の後ろが40桁のコミット SHA でなければ（タグや枝の名前なら）、action は何もせずに失敗します。タグや枝は後から別のコミットに付け替えられるので、あなたが確かめていないコードが、あなたのリポの権限で動くおそれがあるためです。`kako-jun/will` は小文字のまま書いてください。action は版を、ランナーが実際に取り出した自分の置き場所（`github.action_path`。`uses: kako-jun/will@<SHA>` なら `…/_actions/kako-jun/will/<SHA>`）から読み、最後の4つがちょうど `_actions`・`kako-jun`・`will`・40桁の小文字の16進であることを、大小を区別して確かめます（ランナーは取得した action を必ず `<作業の場所>/_actions/<持ち主>/<リポ>/<版>` に置きます。作業場所の中の写し、たとえば `uses: ./vendor/kako-jun/will/<SHA>` は通しません。例外は kako-jun/will 自身の試験の `uses: ./` だけです）。この検査は書き間違い（タグ・枝・大文字）を止めるためのもので、同じ名前のディレクトリを別の場所に作って（たとえば別のリポで `_actions/kako-jun/will/<SHA>` の形をまねて）わざと呼ぶことまでは止めません。`will init` がビルド元の SHA を分からなかったとき（git の外でビルドした、未コミットの変更がある、など）は、`uses: kako-jun/will@unpinned.lock` のまま置きます。`unpinned.lock` は git の枝やタグの名前になれない値で、決して解決されません。40桁の SHA に書き換えるまで、ワークフローは失敗します。
+
+**版に `github.action_ref` は使いません。** composite action の中では、`github.action_ref` が空になったり、別の composite action の中から呼んだ（入れ子の）ときに外側の action の版になったりする既知の不具合があります（[actions/runner#2473](https://github.com/actions/runner/issues/2473)・[#2525](https://github.com/actions/runner/issues/2525)）。そのため、ビルドに使うのと同じ置き場所から版を読みます。入れ子で呼んでも、置き場所は内側の `kako-jun/will` 自身のものなので、確かめる版とビルドするソースはずれません（ただし、入れ子の呼び出しも含め、別のリポから実際に呼んで動くことは、まだ確かめていません）。
+
+**その SHA が kako-jun/will のものかを確かめてください。** GitHub は、フォークにだけあるコミットの SHA でも `uses: kako-jun/will@<SHA>` を解決します（フォークの持ち主が書いたコードが、kako-jun/will の名前で動きます）。手で書くときも、`will init` が書いたときも、`https://api.github.com/repos/kako-jun/will/compare/<SHA>...main` を開き（`gh api repos/kako-jun/will/compare/<SHA>...main --jq .status` でも同じです）、`status` が `identical` か `ahead`（main がその SHA を含む）であることを確かめてください。`behind`・`diverged`・見つからない（404）なら、main のコミットではありません。コミットのページに「このリポのどの枝にも属さない」と出ないことは、どれかの枝にあることしか示さず、main にあることの確かめにはなりません。
+
+`will init` は既にあるワークフローを書き換えません。以前の版を置いたリポ（`issues: read` のもの、`WILL_REV` を書く形のもの）では、`.github/workflows/will.yml` を消してから新しい版の `will init` をやり直すか、上の形に直してください。
+
+**取得元と危険**: ワークフローは https://github.com/kako-jun/will の、`uses:` に書いたコミットの action とソースを取得し（依存は crates.io から、`Cargo.lock` の版）、あなたのリポのランナーでビルドして、上の権限のトークンを渡して実行します。そのコミットのコードを信頼することになります。非公開リポでは中身を読める権限です。版を上げるときは、差分を確かめてから SHA を書き換えてください。
 
 ### 短い期間で試す
 
 使い捨てのリポで一周を確かめるときだけ、分単位の期間（`1m`〜`1440m`）が使えます。`--allow-short` を付けない限り、署名も読み取りもせず「解釈できない」になります。
 
 1. `WILL` を `warn_after = "15m"`、`grace = "15m"` にして `will sign --allow-short`、commit、push
-2. `.github/workflows/will.yml` の `WILL_ALLOW_SHORT` を `"true"` にし、`cron: "17 * * * *"` を `cron: "*/5 * * * *"`（GitHub の最短は5分）にして push
+2. `.github/workflows/will.yml` の `allow-short` を `"true"` にし、`cron: "17 * * * *"` を `cron: "*/5 * * * *"`（GitHub の最短は5分）にして push
 3. `will ping --allow-short` のあと、`will status --allow-short` と Issue で、脈あり → 警告 → 発動（予行）を見る。定期実行は遅れたり抜けたりすることがあります
 4. `will ping --allow-short` で、次の実行が警告の Issue を閉じることを見る
-5. 終わったらワークフローを無効にするか、期間と `WILL_ALLOW_SHORT` と cron を元に戻す（脈を送らなければ、また警告が開きます）
+5. 終わったらワークフローを無効にするか、期間と `allow-short` と cron を元に戻す（脈を送らなければ、また警告が開きます）
 
 ### GitHub に触れずに試す
 
