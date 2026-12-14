@@ -1,0 +1,89 @@
+# will の見張り（試作）を動かす composite action。
+# 利用者のワークフローから `uses: kako-jun/will@<40桁のコミット SHA>` で呼ぶ（雛形は templates/will.yml）。
+# 固定したコミットにある、この action 自身のソースから will をビルドしてキャッシュし、`will tick` を動かす。
+# tick は WILL と脈を読んで状態を計算し、警告の Issue を開く・閉じる、
+# 発動（予行）をコメントする。何も消さず、渡さず、公開しない。
+name: will
+description: WILL と脈を読み、警告の Issue と発動（予行）の記録をそろえる（何も消さず、渡さず、公開しない）
+author: kako-jun
+
+inputs:
+  as-of:
+    description: この時刻（例 2027-02-15T00:00:00Z）に脈がないとして計算する。何も書かない
+    required: false
+    default: ""
+  allow-short:
+    description: 試すときだけ "true"。分単位の短い期間の WILL を読む
+    required: false
+    default: "false"
+  # トークンの入力は作らない。github.token に固定する（下の tick の手順を参照）
+  self-test:
+    description: kako-jun/will 自身の試験（uses ./）専用。ビルドと起動だけを確かめ、tick は動かさない
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # 版を確かめる。コミット SHA で固定していなければ失敗する
+    - id: source
+      shell: bash
+      run: |
+        set -euo pipefail
+        local_test=false
+        if [[ "$ACTION_REF" =~ ^[0-9a-f]{40}$ ]]; then
+          sha="$ACTION_REF"
+        elif [[ -z "$ACTION_REF" && "$REPOSITORY" == "kako-jun/will" ]]; then
+          # kako-jun/will 自身の試験（uses: ./）だけ。いま試しているコミットを使う
+          sha="$COMMIT"
+          local_test=true
+        else
+          echo "uses: kako-jun/will@ の後ろに、kako-jun/will の40桁のコミット SHA を書いてください（タグや枝の名前では動きません）" >&2
+          exit 1
+        fi
+        if [[ "$SELF_TEST" == "true" && "$local_test" != "true" ]]; then
+          echo "self-test は kako-jun/will 自身の試験（uses: ./）でだけ使えます" >&2
+          exit 1
+        fi
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      env:
+        # 入力や文脈は環境変数で渡し、スクリプトに埋め込まない
+        ACTION_REF: ${{ github.action_ref }}
+        REPOSITORY: ${{ github.repository }}
+        COMMIT: ${{ github.sha }}
+        SELF_TEST: ${{ inputs.self-test }}
+    - id: cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ~/.will-action/bin
+        key: will-${{ runner.os }}-${{ steps.source.outputs.sha }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # 固定したコミットにある、この action 自身のソースからビルドする（依存は crates.io から、Cargo.lock の版）
+        cargo install --locked --path "$GITHUB_ACTION_PATH/crates/will-cli" --root "$HOME/.will-action" --target-dir "$RUNNER_TEMP/will-target"
+    - shell: bash
+      run: |
+        set -euo pipefail
+        echo "$HOME/.will-action/bin" >> "$GITHUB_PATH"
+    - if: inputs.self-test == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # ビルドと起動だけを確かめる。kako-jun/will 自身には WILL が無いので、tick は動かさない
+        will --version
+    - if: inputs.self-test != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        args=(tick)
+        if [[ "$WILL_ALLOW_SHORT" == "true" ]]; then args+=(--allow-short); fi
+        # 入力は環境変数で渡し、スクリプトに埋め込まない
+        if [[ -n "$AS_OF" ]]; then args+=("--as-of=$AS_OF"); fi
+        will "${args[@]}"
+      env:
+        # github.token に固定する（入力で差し替えさせない）。別のトークンでは、見張りが開いた警告と認識できない
+        GH_TOKEN: ${{ github.token }}
+        WILL_ALLOW_SHORT: ${{ inputs.allow-short }}
+        AS_OF: ${{ inputs.as-of }}
