@@ -492,6 +492,8 @@ fn source_script() -> String {
 
 /// 版を確かめる手順に渡す環境変数。
 struct Source<'a> {
+    /// ランナーの github.action_ref に当たる値。手順はこれを読まない（入れ子では外側の版、composite では空になりうる）。
+    /// 版が置き場所だけで決まることを確かめるため、ACTION_REF と GITHUB_ACTION_REF に入れて渡す
     action_ref: &'a str,
     action_path: &'a str,
     workspace: &'a str,
@@ -515,7 +517,8 @@ impl Source<'_> {
     /// `$GITHUB_STEP_SUMMARY` を与えて動かす。
     fn exec(&self, summary: Option<&Path>) -> Ran {
         let script = source_script();
-        assert!(script.contains("ACTION_REF"), "{script}");
+        assert!(script.contains("ACTION_PATH"), "{script}");
+        assert!(!script.contains("ACTION_REF"), "{script}");
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("output");
         let mut command = Process::new("bash");
@@ -526,6 +529,7 @@ impl Source<'_> {
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
             .env("ACTION_REF", self.action_ref)
+            .env("GITHUB_ACTION_REF", self.action_ref)
             .env("ACTION_PATH", self.action_path)
             .env("WORKSPACE", self.workspace)
             .env("SELF_TEST", self.self_test)
@@ -539,7 +543,7 @@ impl Source<'_> {
         let stderr = String::from_utf8(result.stderr).unwrap();
         let ok = result.status.success();
         if !ok {
-            let what = self.action_ref;
+            let what = self.action_path;
             assert!(!output.exists(), "失敗したのに出力がある: {what:?}");
             assert!(!stderr.is_empty(), "失敗の理由が出ていない: {what:?}");
         }
@@ -554,16 +558,17 @@ impl Source<'_> {
 /// 利用者のリポ（uses: ./ ではない）の作業場所。
 const OUTSIDE: &str = "/home/runner/work/notes/notes";
 
-/// `uses: kako-jun/will@<action_ref>` で呼ばれたときの、ランナー上の action の置き場所。
-fn installed(action_ref: &str) -> String {
-    format!("/home/runner/work/_actions/kako-jun/will/{action_ref}")
+/// `uses: kako-jun/will@<rev>` で呼ばれたときの、Linux のランナー上の action の置き場所。
+fn installed(rev: &str) -> String {
+    format!("/home/runner/work/_actions/kako-jun/will/{rev}")
 }
 
-/// 利用者のワークフローの steps から直接、版を固定して呼んだ形で動かす。allow-short は "false"。
-fn pinned_with(action_ref: &str, self_test: &str, allow_short: &str) -> Ran {
+/// 利用者のワークフローの steps から `uses: kako-jun/will@<rev>` で呼んだ形で動かす。allow-short は "false"。
+/// github.action_ref は composite action の中で空になりうるので、空で渡す（版は置き場所だけで決まる）。
+fn pinned_with(rev: &str, self_test: &str, allow_short: &str) -> Ran {
     Source {
-        action_ref,
-        action_path: &installed(action_ref),
+        action_ref: "",
+        action_path: &installed(rev),
         workspace: OUTSIDE,
         self_test,
         allow_short,
@@ -571,8 +576,8 @@ fn pinned_with(action_ref: &str, self_test: &str, allow_short: &str) -> Ran {
     .run()
 }
 
-fn pinned(action_ref: &str, self_test: &str) -> Option<String> {
-    pinned_with(action_ref, self_test, "false").output
+fn pinned(rev: &str, self_test: &str) -> Option<String> {
+    pinned_with(rev, self_test, "false").output
 }
 
 /// uses: ./ で、取り出したリポ自身を呼んだ形で動かす（版は空、置き場所は作業場所）。
@@ -628,8 +633,6 @@ fn action_accepts_only_exactly_forty_lowercase_hex_digits() {
     for ok in [sha, digits, "ffffffffffffffffffffffffffffffffffffffff"] {
         assert_eq!(pinned(ok, "false"), passed(ok, "tick"), "{ok}");
     }
-    let (repo, _) = checked_out();
-    let repo = repo.path().to_str().unwrap();
     let mixed = format!("{}{}", sha[..39].to_uppercase(), &sha[39..]);
     for bad in [
         sha[..39].to_string(),                     // 39桁
@@ -650,29 +653,21 @@ fn action_accepts_only_exactly_forty_lowercase_hex_digits() {
         format!("{sha}\n{sha}"),                   // 2行
         format!("{}..{}", &sha[..19], &sha[..19]), // 範囲の形
     ] {
-        assert_eq!(pinned(&bad, "false"), None, "{bad:?}");
-        // uses: ./ と同じ置き場所でも、空でない固定されない版は通さない
-        let ran = Source {
-            action_ref: &bad,
-            action_path: repo,
-            workspace: repo,
-            self_test: "true",
-            allow_short: "false",
-        }
-        .run();
+        let ran = pinned_with(&bad, "false", "false");
         assert_eq!(ran.output, None, "{bad:?}");
+        assert!(ran.stderr.contains("40桁のコミット SHA"), "{}", ran.stderr);
     }
 }
 
-/// 確かめる版と、ビルドするソース（action の置き場所）を同じものにする。
-/// 入れ子の composite action では github.action_ref が外側の版になりうるので、置き場所が合わなければ止める。
+/// 版は、ランナーが取り出してビルドに使う置き場所（github.action_path）だけから読む。
+/// github.action_ref は composite action の中で空や外側の版になりうるので読まない（actions/runner#2473・#2525）。
 #[test]
-fn action_fails_when_its_path_does_not_match_the_pinned_version() {
+fn action_reads_the_version_only_from_its_path() {
     let sha = "0123456789abcdef0123456789abcdef01234567";
     let other = "fedcba9876fedcba9876fedcba9876fedcba9876";
-    let at = |action_path: &str| {
+    let at = |action_ref: &str, action_path: &str| {
         Source {
-            action_ref: sha,
+            action_ref,
             action_path,
             workspace: OUTSIDE,
             self_test: "false",
@@ -681,35 +676,82 @@ fn action_fails_when_its_path_does_not_match_the_pinned_version() {
         .run()
     };
     for path in [
+        // Linux のランナー
         installed(sha),
-        // Windows のランナー（\ は / にそろえて比べる）
+        // Windows のランナー（\ は / にそろえて読む）
         format!("D:\\a\\_actions\\kako-jun\\will\\{sha}"),
         format!("C:\\actions-runner\\_work\\_actions\\kako-jun/will\\{sha}"),
+        // 末尾の / は1つだけ外す
+        format!("{}/", installed(sha)),
+        format!("D:\\a\\_actions\\kako-jun\\will\\{sha}\\"),
     ] {
-        assert_eq!(at(&path).output, passed(sha, "tick"), "{path}");
+        // action_ref が空でも、別の値でも、置き場所で決まる
+        for action_ref in ["", sha, other, "v1", "main"] {
+            assert_eq!(
+                at(action_ref, &path).output,
+                passed(sha, "tick"),
+                "{path} {action_ref}"
+            );
+        }
     }
+    let mixed = format!("{}{}", sha[..39].to_uppercase(), &sha[39..]);
     for path in [
+        // タグ・枝の名前
+        installed("v1"),
+        installed("v1.0.0"),
+        installed("main"),
+        installed("unpinned.lock"),
+        // 桁数
+        installed(&sha[..39]),
+        installed(&format!("{sha}0")),
+        // 大文字の16進
+        installed(&sha.to_uppercase()),
+        installed(&mixed),
+        format!("D:\\a\\_actions\\kako-jun\\will\\{}", sha.to_uppercase()),
+        // 似た名前・大小の違う名前
+        format!("/home/runner/work/_actions/kako-jun/will2/{sha}"),
+        format!("/home/runner/work/_actions/kako-jun/will-fork/{sha}"),
+        format!("/home/runner/work/_actions/xkako-jun/will/{sha}"),
+        format!("/home/runner/work/_actions/kako-jun/Will/{sha}"),
+        // フォークの持ち主
+        format!("/home/runner/work/_actions/someone/will/{sha}"),
         // 入れ子: 外側の action の置き場所
         "/home/runner/work/_actions/someone/wrapper/v1".to_string(),
         format!("/home/runner/work/_actions/someone/wrapper/{sha}"),
-        // 別の版のソース
-        installed(other),
-        format!("D:\\a\\_actions\\kako-jun\\will\\{other}"),
-        // 大小を区別する
-        format!("/home/runner/work/_actions/Kako-jun/will/{sha}"),
-        format!("/home/runner/work/_actions/kako-jun/Will/{sha}"),
-        format!("D:\\a\\_actions\\kako-jun\\will\\{}", sha.to_uppercase()),
-        // 似た名前
-        format!("/home/runner/work/_actions/kako-jun/will-fork/{sha}"),
-        format!("/home/runner/work/_actions/xkako-jun/will/{sha}"),
-        format!("/home/runner/work/_actions/kako-jun/will/{sha}/sub"),
+        // 置き場所の下や、置き場所の外
+        format!("{}/sub", installed(sha)),
+        format!("{}//", installed(sha)),
         format!("kako-jun/will/{sha}"),
+        sha.to_string(),
         String::new(),
     ] {
-        let ran = at(&path);
-        assert_eq!(ran.output, None, "{path}");
-        assert!(ran.stderr.contains("入れ子"), "{path}: {}", ran.stderr);
+        // action_ref が正しい SHA でも、置き場所が違えば通さない
+        for action_ref in ["", sha] {
+            let ran = at(action_ref, &path);
+            assert_eq!(ran.output, None, "{path} {action_ref}");
+            assert!(ran
+                .stderr
+                .contains("uses: kako-jun/will@<40桁のコミット SHA>"));
+            assert!(ran.stderr.contains("タグや枝の名前では動きません"));
+        }
     }
+    // 大小の違う持ち主は、小文字で書くよう案内する
+    let ran = at(
+        sha,
+        &format!("/home/runner/work/_actions/Kako-Jun/will/{sha}"),
+    );
+    assert_eq!(ran.output, None);
+    assert!(
+        ran.stderr
+            .contains("kako-jun/will は小文字のまま書いてください"),
+        "{}",
+        ran.stderr
+    );
+
+    // 入れ子: 外側の composite action（someone/wrapper@v1）の中から kako-jun/will@<sha> を呼ぶと、
+    // action_ref は外側の v1 になりうるが、内側の置き場所は kako-jun/will 自身のものなので、その版で通る
+    assert_eq!(at("v1", &installed(sha)).output, passed(sha, "tick"));
+    assert_eq!(at(other, &installed(sha)).output, passed(sha, "tick"));
 }
 
 /// uses: ./ かどうかは、置き場所が作業場所と同じディレクトリか（-ef）で決める。リポの名前には頼らない。

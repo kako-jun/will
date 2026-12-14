@@ -102,7 +102,7 @@
 実際の GitHub で確かめたのは、`init`・`ping`・`status` と、公開リポでの見張りの手動実行（脈ありの判定まで）です。次はまだ確かめていません（試験は手元のファイルと偽の `gh` で行っています）。
 
 - 実際の GitHub で、警告の Issue を開く・記録する・閉じること、通知が届くこと
-- 別のリポのワークフローから action `kako-jun/will@<コミット SHA>` を呼んで動くこと（試験は、will 自身の CI での `uses: ./` によるビルドと起動までです）
+- 別のリポのワークフローから action `kako-jun/will@<コミット SHA>` を呼んで動くこと。実際のランナーの置き場所から版を読めること（入れ子の呼び出しを含む）も、まだ確かめていません（試験は、will 自身の CI での `uses: ./` によるビルドと起動と、置き場所の形を与えて版の検査を動かすところまでです）
 - 定期実行（schedule）による起動
 - 公開リポで60日間活動がないと定期実行が止まる条件への対応（止まると何も判定されません）
 - 非公開リポの見張りは、Actions の利用枠や課金の設定しだいで動かないことがあります
@@ -180,9 +180,9 @@ action は、固定したコミットにある自分自身のソースから wil
 
 トークンの入力はありません。action の中で `github.token` に固定しています。別のトークンでは、見張りが開いた警告の Issue を見張りのものと認識できないためです。
 
-**版はコミット SHA で固定します。** `uses: kako-jun/will@` の後ろが40桁のコミット SHA でなければ（タグや枝の名前なら）、action は何もせずに失敗します。タグや枝は後から別のコミットに付け替えられるので、あなたが確かめていないコードが、あなたのリポの権限で動くおそれがあるためです。`kako-jun/will` は小文字のまま書いてください（action は自分の置き場所が `kako-jun/will/<その SHA>` で終わることを、大小を区別して確かめます）。`will init` がビルド元の SHA を分からなかったとき（git の外でビルドした、未コミットの変更がある、など）は、`uses: kako-jun/will@unpinned.lock` のまま置きます。`unpinned.lock` は git の枝やタグの名前になれない値で、決して解決されません。40桁の SHA に書き換えるまで、ワークフローは失敗します。
+**版はコミット SHA で固定します。** `uses: kako-jun/will@` の後ろが40桁のコミット SHA でなければ（タグや枝の名前なら）、action は何もせずに失敗します。タグや枝は後から別のコミットに付け替えられるので、あなたが確かめていないコードが、あなたのリポの権限で動くおそれがあるためです。`kako-jun/will` は小文字のまま書いてください。action は版を、ランナーが実際に取り出した自分の置き場所（`github.action_path`。`uses: kako-jun/will@<SHA>` なら `…/_actions/kako-jun/will/<SHA>`）から読み、最後の3つがちょうど `kako-jun`・`will`・40桁の小文字の16進であることを、大小を区別して確かめます。`will init` がビルド元の SHA を分からなかったとき（git の外でビルドした、未コミットの変更がある、など）は、`uses: kako-jun/will@unpinned.lock` のまま置きます。`unpinned.lock` は git の枝やタグの名前になれない値で、決して解決されません。40桁の SHA に書き換えるまで、ワークフローは失敗します。
 
-**入れ子の呼び出しはできません。** 別の composite action の中から `kako-jun/will` を呼ぶと、GitHub の不具合で、action が受け取る版が外側の action のものになることがあります（[actions/runner#2473](https://github.com/actions/runner/issues/2473)・[#2525](https://github.com/actions/runner/issues/2525)）。版を確かめられないので、action は置き場所と版が一致しなければ失敗します。ワークフローの `steps:` から直接呼んでください。
+**版に `github.action_ref` は使いません。** composite action の中では、`github.action_ref` が空になったり、別の composite action の中から呼んだ（入れ子の）ときに外側の action の版になったりする既知の不具合があります（[actions/runner#2473](https://github.com/actions/runner/issues/2473)・[#2525](https://github.com/actions/runner/issues/2525)）。そのため、ビルドに使うのと同じ置き場所から版を読みます。入れ子で呼んでも、置き場所は内側の `kako-jun/will` 自身のものなので、確かめる版とビルドするソースはずれません（ただし、入れ子の呼び出しも含め、別のリポから実際に呼んで動くことは、まだ確かめていません）。
 
 **その SHA が kako-jun/will のものかを確かめてください。** GitHub は、フォークにだけあるコミットの SHA でも `uses: kako-jun/will@<SHA>` を解決します（フォークの持ち主が書いたコードが、kako-jun/will の名前で動きます）。手で書くときも、`will init` が書いたときも、`https://github.com/kako-jun/will/commit/<SHA>` を開き、このコミットがこのリポのどの枝にも属さない（フォークのものかもしれない）という表示が出ないこと、つまり main にあることを確かめてください。
 
