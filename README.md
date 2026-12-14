@@ -96,7 +96,7 @@
 - Releases でのバイナリ配布（[.github/workflows/release.yml](.github/workflows/release.yml) を置いただけで、タグは打っていません。公開するかは依頼者が決めます）。release.yml の決まりと限界:
   - タグ（`v` で始まる）を push すると、4ターゲットのバイナリと `SHA256SUMS`（`sha256sum -c SHA256SUMS` で確かめられる形）を、Releases の**下書き**に置きます。公開は依頼者が手で行います
   - タグから先頭の `v` を除いたものが、`crates/will-cli/Cargo.toml` の `version` と違えば、ビルドの前に失敗します（例: 版が `0.0.1` ならタグは `v0.0.1`）
-  - 同じタグの Releases（下書きを含む）が既にあると、やり直しは最後の手順で失敗します。やり直すときは、先にその Releases を消してください
+  - 同じタグの Releases（下書きを含む）が既にあると、Releases を作る前に失敗します（下書きはタグを占めないので、`gh release view` で確かめてから作ります）。やり直すときは、先にその Releases を消してください
   - Linux のバイナリは `ubuntu-latest` でビルドし、その glibc に結びつきます。それより古い glibc の Linux では動かないことがあります（その場合は `cargo install` でビルドしてください）。musl の静的なビルドと、ビルドの来歴の証明（attestation）はまだありません
 
 実際の GitHub で確かめたのは、`init`・`ping`・`status` と、公開リポでの見張りの手動実行（脈ありの判定まで）です。次はまだ確かめていません（試験は手元のファイルと偽の `gh` で行っています）。

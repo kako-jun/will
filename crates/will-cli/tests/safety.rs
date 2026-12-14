@@ -854,3 +854,101 @@ fn release_checks_that_the_tag_matches_the_crate_version() {
         assert!(stderr.contains("will-cli の版"), "{tag}: {stderr}");
     }
 }
+
+/// 下書きの Releases はタグを占めないので、やり直すと同じタグの下書きがもう1つできうる。
+/// Releases を作る手順より前に、同じタグの Releases（下書きを含む）があれば止める手順がある。
+/// その bash を偽の `gh` で実際に動かす。
+#[test]
+fn release_stops_before_creating_a_second_release_for_the_same_tag() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let release = include_str!("../../../.github/workflows/release.yml");
+    let publish = jobs(release)
+        .into_iter()
+        .find(|(n, _)| *n == "release")
+        .unwrap()
+        .1;
+    let steps: Vec<&str> = publish.split("\n      - ").collect();
+    let view: Vec<usize> = (0..steps.len())
+        .filter(|&i| steps[i].contains("gh release view"))
+        .collect();
+    let create: Vec<usize> = (0..steps.len())
+        .filter(|&i| steps[i].contains("gh release create"))
+        .collect();
+    assert_eq!(view.len(), 1, "{publish}");
+    assert_eq!(create.len(), 1, "{publish}");
+    // 確かめる手順は、作る手順の直前
+    assert_eq!(view[0] + 1, create[0], "{publish}");
+    let step = steps[view[0]];
+    // 作る手順と同じタグとトークンで確かめる
+    for line in [
+        "GH_TOKEN: ${{ github.token }}",
+        "TAG: ${{ inputs.tag || github.ref_name }}",
+    ] {
+        assert!(step.contains(line), "{step}");
+        assert!(steps[create[0]].contains(line), "{}", steps[create[0]]);
+    }
+    let script: String = step
+        .split_once("run: |\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("          "))
+        .map(|l| format!("{}\n", l.strip_prefix("          ").unwrap_or("")))
+        .collect();
+    assert!(!script.contains("${{"), "{script}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let gh = dir.path().join("gh");
+    fs::write(
+        &gh,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CALLS\"\nprintf '%s\\n' \"$OUT\" >&2\nexit \"$CODE\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let calls = dir.path().join("calls");
+    let run = |code: &str, out: &str| {
+        let result = Process::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .env("CALLS", &calls)
+            .env("CODE", code)
+            .env("OUT", out)
+            .env("TAG", "v0.1.0")
+            .env("GITHUB_REPOSITORY", "example/will")
+            .env("GH_TOKEN", "token")
+            .output()
+            .unwrap();
+        (
+            result.status.success(),
+            String::from_utf8(result.stderr).unwrap(),
+        )
+    };
+    // 既にある（下書きを含む）なら止める
+    let (ok, stderr) = run("0", "");
+    assert!(!ok);
+    assert!(
+        stderr.contains(
+            "Releases v0.1.0 が既にあります（下書きを含む）。消してからやり直してください"
+        ),
+        "{stderr}"
+    );
+    // 無いと分かったときだけ通る
+    let (ok, stderr) = run("1", "release not found");
+    assert!(ok, "{stderr}");
+    // 無いと確かめられなかった（ネットワーク・権限の失敗）なら止める
+    for out in [
+        "HTTP 401: Bad credentials",
+        "error connecting to api.github.com",
+        "",
+    ] {
+        let (ok, stderr) = run("1", out);
+        assert!(!ok, "{out}");
+        assert!(stderr.contains("確かめられませんでした"), "{out}: {stderr}");
+    }
+    // 呼ぶのは、そのタグとリポの view だけ
+    let calls = fs::read_to_string(&calls).unwrap();
+    assert!(calls
+        .lines()
+        .all(|l| l == "release view v0.1.0 --repo example/will --json tagName"));
+}

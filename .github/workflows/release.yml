@@ -1,7 +1,7 @@
 # タグ（v で始まる）を push すると、4ターゲットの will と SHA256SUMS を、GitHub Releases の下書きに置く。
 # 下書きを公開するかは依頼者が決める（このワークフローは公開しない）。
 # 置いてあるだけで、タグはまだ打っていない。
-# 同じタグでやり直すと、その Releases（下書きを含む）が既にあるので失敗する。やり直すときは、先に Releases を消す。
+# 同じタグでやり直すと、その Releases（下書きを含む）が既にあるので、作る前に失敗する。やり直すときは、先に Releases を消す。
 name: release
 
 on:
@@ -123,8 +123,25 @@ jobs:
           sha256sum -- will-* > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
           cat SHA256SUMS
+      # 下書きの Releases はタグを占めないので、やり直すと同じタグの下書きがもう1つできうる。
+      # 作る前に、同じタグの Releases（下書きを含む。gh の release view は下書きも探す）があれば止める。
+      # 「無い」と確かめられなかったとき（ネットワークや権限の失敗）も止める
+      - run: |
+          set -euo pipefail
+          if found="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1)"; then
+            echo "Releases $TAG が既にあります（下書きを含む）。消してからやり直してください" >&2
+            exit 1
+          fi
+          if [[ "$found" != *"release not found"* ]]; then
+            echo "Releases $TAG が既にあるかを確かめられませんでした: $found" >&2
+            exit 1
+          fi
+          echo "Releases $TAG はまだありません"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
       # 外部の action を増やさず、ランナーにある gh で Releases の下書きを作る。公開は依頼者が手で行う。
-      # タグが無ければ失敗する。同じタグの Releases が既にあっても失敗する
+      # タグが無ければ失敗する
       - run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
