@@ -20,7 +20,9 @@ use crate::platform::{
 
 const WORKFLOW: &str = include_str!("../../../templates/will.yml");
 /// 雛形の `uses:` の、版が未記入の置き場所。`init` がビルド元の SHA に置き換える。
-const UNPINNED: &str = "kako-jun/will@unpinned";
+/// `unpinned.lock` は、`.lock` で終わるので git の枝やタグの名前になれない（`git check-ref-format`）。
+/// `unpinned` のような普通の名前だと、いつか同名の枝やタグができたとき、書き換え忘れのワークフローがそれを取得してしまう。
+const UNPINNED: &str = "kako-jun/will@unpinned.lock";
 /// このバイナリのビルド元。分からなければ空（build.rs）。
 const BUILD_SHA: &str = env!("WILL_BUILD_SHA");
 
@@ -152,9 +154,10 @@ pub fn init(platform: &dyn Platform, repo: &str, key: Option<PathBuf>) -> Result
             "  見張り: .github/workflows/{WORKFLOW_FILE} を作りました（毎時 will tick を動かします）"
         );
         if BUILD_SHA.is_empty() {
-            say!("  注意: この will はビルド元の版が分からないため、ワークフローの uses: が {UNPINNED} のままです。unpinned を40桁のコミット SHA に書き換えるまで、見張りは失敗します");
+            say!("  注意: この will はビルド元の版が分からないため、ワークフローの uses: が {UNPINNED} のままです。unpinned.lock を、kako-jun/will の main にある40桁のコミット SHA に書き換えるまで、見張りは失敗します");
         } else {
             say!("  見張りが使う版: kako-jun/will の {BUILD_SHA}");
+            say!("  この SHA が kako-jun/will の main にあることを確かめてください: https://github.com/kako-jun/will/commit/{BUILD_SHA} を開き、どの枝にも属さないという表示が出ないこと（フォークや手元だけのコミットでも、GitHub は uses: を解決します）");
         }
     } else {
         say!("  見張り: .github/workflows/{WORKFLOW_FILE} は既にあるので、変えていません");

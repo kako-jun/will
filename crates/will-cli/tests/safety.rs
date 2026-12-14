@@ -717,7 +717,7 @@ fn every_external_action_is_pinned_to_a_commit() {
     }
     // 雛形の uses: は自分の action の1行だけ（版は init が書き込む）
     let template = include_str!("../../../templates/will.yml");
-    assert_eq!(uses_values(template), ["kako-jun/will@unpinned"]);
+    assert_eq!(uses_values(template), ["kako-jun/will@unpinned.lock"]);
     assert_eq!(template.matches("uses:").count(), 1);
 }
 

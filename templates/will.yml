@@ -27,12 +27,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      # 見張りが使う will の版。@ の後ろは https://github.com/kako-jun/will の40桁のコミット SHA。
-      # `will init` が自分のビルド元を書き込む。unpinned のままなら、このワークフローは失敗する。
-      # タグや枝の名前では動かない（action が失敗させる）。
+      # 見張りが使う will の版。@ の後ろは https://github.com/kako-jun/will の main にある40桁のコミット SHA。
+      # `will init` が自分のビルド元を書き込む。unpinned.lock のままなら、このワークフローは失敗する
+      # （unpinned.lock は git の枝やタグの名前になれない値で、決して解決されない）。
+      # タグや枝の名前では動かない（action が失敗させる）。kako-jun/will は小文字のまま書く。
       # このコミットのコードがあなたのリポで動くので、変えるときは中身を確かめること。
+      # フォークにだけあるコミットの SHA でも GitHub は解決するので、
+      # https://github.com/kako-jun/will/commit/<SHA> を開き、どの枝にも属さないという表示が出ないことを確かめる。
       # トークンは action の中で github.token に固定している（別のトークンでは、見張りが開いた警告と認識できない）。
-      - uses: kako-jun/will@unpinned
+      - uses: kako-jun/will@unpinned.lock
         with:
           # 手動実行の入力。action の中で環境変数として渡し、スクリプトに埋め込まない
           as-of: ${{ inputs.as_of }}

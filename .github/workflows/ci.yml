@@ -18,11 +18,15 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
-  # action.yml の自己試験。ビルドと起動だけを確かめる（kako-jun/will 自身には WILL が無いので、tick は動かさない）
+  # action.yml の自己試験。ビルドと起動だけを確かめる（kako-jun/will 自身には WILL が無いので、tick は動かさない）。
+  # action は、置き場所が取り出したリポ（github.workspace）と同じときだけ uses: ./ と見なし、
+  # 取り出したコミット（git rev-parse HEAD）をキャッシュのキーに使う
   action:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: ./
         with:
           self-test: "true"
