@@ -410,15 +410,17 @@ fn ping_shows_the_destination_before_posting() {
         .stdout(contains("行き先:"));
 }
 
-/// 雛形の版を確かめる手順を実際に動かす。版が無ければ失敗する。
+/// action の版を確かめる手順を実際に動かす。コミット SHA で固定していなければ失敗する。
 #[test]
 fn workflow_template_requires_a_pinned_version() {
     let template = include_str!("../../../templates/will.yml");
     assert!(template.contains("timeout-minutes:"));
-    assert!(template.contains("WILL_REV: \"\""));
+    assert!(template.contains("- uses: kako-jun/will@unpinned\n"));
     assert!(!template.contains("ls-remote"));
+    let action = include_str!("../../../action.yml");
     // 外部の action はタグではなくコミットで固定する
-    for line in template.lines().filter(|l| l.contains("uses:")) {
+    let uses = |l: &&str| l.trim_start().trim_start_matches("- ").starts_with("uses:");
+    for line in action.lines().filter(uses) {
         let rev = line.split_once('@').unwrap().1;
         let sha = rev.split_whitespace().next().unwrap();
         assert!(
@@ -426,32 +428,53 @@ fn workflow_template_requires_a_pinned_version() {
             "{line}"
         );
     }
-    let script: String = template
-        .split_once("        run: |\n")
+    let script: String = action
+        .split_once("      run: |\n")
         .unwrap()
         .1
         .lines()
-        .take_while(|l| l.starts_with("          "))
+        .take_while(|l| l.starts_with("        "))
         .map(|l| format!("{}\n", l.trim_start()))
         .collect();
 
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("output");
-    let run = |rev: &str| {
-        Process::new("bash")
+    let commit = "fedcba9876fedcba9876fedcba9876fedcba9876";
+    let run = |action_ref: &str, repository: &str, self_test: &str| {
+        let _ = fs::remove_file(&output);
+        let ok = Process::new("bash")
             .args(["--noprofile", "--norc", "-c", &script])
-            .env("WILL_REV", rev)
+            .env("ACTION_REF", action_ref)
+            .env("REPOSITORY", repository)
+            .env("COMMIT", commit)
+            .env("SELF_TEST", self_test)
             .env("GITHUB_OUTPUT", &output)
             .status()
             .unwrap()
-            .success()
+            .success();
+        ok.then(|| fs::read_to_string(&output).unwrap())
     };
-    assert!(!run(""));
-    assert!(!run("main"));
-    assert!(!output.exists());
-    let sha = "0123456789012345678901234567890123456789";
-    assert!(run(sha));
-    assert_eq!(fs::read_to_string(&output).unwrap(), format!("sha={sha}\n"));
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    for (action_ref, repository) in [
+        ("", "someone/notes"),
+        ("main", "someone/notes"),
+        ("v1", "kako-jun/will"),
+        ("unpinned", "someone/notes"),
+        (&sha.to_uppercase(), "someone/notes"),
+    ] {
+        assert_eq!(run(action_ref, repository, "false"), None, "{action_ref}");
+        assert!(!output.exists());
+    }
+    assert_eq!(
+        run(sha, "someone/notes", "false"),
+        Some(format!("sha={sha}\n"))
+    );
+    // 固定しない呼び出しは、kako-jun/will 自身の試験だけ
+    let local = Some(format!("sha={commit}\n"));
+    assert_eq!(run("", "kako-jun/will", "false"), local);
+    assert_eq!(run("", "kako-jun/will", "true"), local);
+    assert_eq!(run(sha, "someone/notes", "true"), None);
+    assert_eq!(run(sha, "kako-jun/will", "true"), None);
 }
 
 #[test]
@@ -460,7 +483,11 @@ fn init_writes_the_build_version_into_the_workflow() {
     let root = sandbox.path();
     set_up(root);
     let workflow = fs::read_to_string(root.join("work/.github/workflows/will.yml")).unwrap();
-    let expected = format!("WILL_REV: \"{}\"\n", env!("WILL_BUILD_SHA"));
+    let rev = match env!("WILL_BUILD_SHA") {
+        "" => "unpinned",
+        sha => sha,
+    };
+    let expected = format!("- uses: kako-jun/will@{rev}\n");
     assert!(workflow.contains(&expected), "{workflow}");
 }
 

@@ -651,8 +651,11 @@ fn workflow_template_can_write_issues_only_and_runs_one_at_a_time() {
     assert!(template.contains("permissions:\n  contents: read\n  issues: write\n\n"));
     assert_eq!(template.matches(": write").count(), 1);
     assert!(template.contains("concurrency:\n  group: will-tick\n  cancel-in-progress: false\n"));
-    assert!(template.contains("WILL_ALLOW_SHORT: \"false\""));
-    // 入力はスクリプトに埋め込まず、環境変数で渡す
+    assert!(template.contains("allow-short: \"false\""));
+    // 入力は action に渡すだけ。action の中で環境変数として渡し、スクリプトに埋め込まない
     assert_eq!(template.matches("${{ inputs.").count(), 1);
-    assert!(template.contains("AS_OF: ${{ inputs.as_of }}"));
+    assert!(template.contains("as-of: ${{ inputs.as_of }}"));
+    let action = include_str!("../../../action.yml");
+    assert!(action.contains("AS_OF: ${{ inputs.as-of }}"));
+    assert!(action.contains("GH_TOKEN: ${{ github.token }}"));
 }

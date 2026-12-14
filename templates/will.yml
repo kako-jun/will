@@ -22,44 +22,19 @@ concurrency:
   group: will-tick
   cancel-in-progress: false
 
-env:
-  # 見張りが使う will の版。https://github.com/kako-jun/will の40桁のコミット SHA。
-  # `will init` が自分のビルド元を書き込む。空のままなら、このワークフローは失敗する。
-  # このコミットのコードがあなたのリポで動くので、変えるときは中身を確かめること。
-  WILL_REV: ""
-  # 試すときだけ "true"。分単位の短い期間の WILL を読む。
-  WILL_ALLOW_SHORT: "false"
-
 jobs:
   tick:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - id: source
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! "$WILL_REV" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "WILL_REV に kako-jun/will の40桁のコミット SHA を書いてください" >&2
-            exit 1
-          fi
-          echo "sha=$WILL_REV" >> "$GITHUB_OUTPUT"
-      - id: cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      # 見張りが使う will の版。@ の後ろは https://github.com/kako-jun/will の40桁のコミット SHA。
+      # `will init` が自分のビルド元を書き込む。unpinned のままなら、このワークフローは失敗する。
+      # タグや枝の名前では動かない（action が失敗させる）。
+      # このコミットのコードがあなたのリポで動くので、変えるときは中身を確かめること。
+      # トークンは action の中で github.token に固定している（別のトークンでは、見張りが開いた警告と認識できない）。
+      - uses: kako-jun/will@unpinned
         with:
-          path: ~/.cargo/bin/will
-          key: will-${{ runner.os }}-${{ steps.source.outputs.sha }}
-      - if: steps.cache.outputs.cache-hit != 'true'
-        run: cargo install --locked --git https://github.com/kako-jun/will --rev "${{ steps.source.outputs.sha }}" will-cli
-      - shell: bash
-        run: |
-          set -euo pipefail
-          args=(tick)
-          if [[ "$WILL_ALLOW_SHORT" == "true" ]]; then args+=(--allow-short); fi
-          # 入力は環境変数で渡し、スクリプトに埋め込まない
-          if [[ -n "$AS_OF" ]]; then args+=("--as-of=$AS_OF"); fi
-          will "${args[@]}"
-        env:
-          # github.token のままにする。別のトークンでは、見張りが開いた警告と認識できない
-          GH_TOKEN: ${{ github.token }}
-          AS_OF: ${{ inputs.as_of }}
+          # 手動実行の入力。action の中で環境変数として渡し、スクリプトに埋め込まない
+          as-of: ${{ inputs.as_of }}
+          # 試すときだけ "true"。分単位の短い期間の WILL を読む
+          allow-short: "false"

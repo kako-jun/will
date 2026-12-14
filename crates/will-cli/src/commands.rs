@@ -19,7 +19,8 @@ use crate::platform::{
 };
 
 const WORKFLOW: &str = include_str!("../../../templates/will.yml");
-const UNPINNED: &str = "WILL_REV: \"\"";
+/// 雛形の `uses:` の、版が未記入の置き場所。`init` がビルド元の SHA に置き換える。
+const UNPINNED: &str = "kako-jun/will@unpinned";
 /// このバイナリのビルド元。分からなければ空（build.rs）。
 const BUILD_SHA: &str = env!("WILL_BUILD_SHA");
 
@@ -141,13 +142,17 @@ pub fn init(platform: &dyn Platform, repo: &str, key: Option<PathBuf>) -> Result
         say!("WILL は既にあるので、変えていません。");
     }
     say!("  鍵: {}（ssh-ed25519）", key.display());
-    let workflow = WORKFLOW.replacen(UNPINNED, &format!("WILL_REV: \"{BUILD_SHA}\""), 1);
+    let workflow = if BUILD_SHA.is_empty() {
+        WORKFLOW.to_string()
+    } else {
+        WORKFLOW.replacen(UNPINNED, &format!("kako-jun/will@{BUILD_SHA}"), 1)
+    };
     if create_new(&workflow_path, &workflow)? {
         say!(
             "  見張り: .github/workflows/{WORKFLOW_FILE} を作りました（毎時 will tick を動かします）"
         );
         if BUILD_SHA.is_empty() {
-            say!("  注意: この will はビルド元の版が分からないため、WILL_REV が空です。40桁のコミット SHA を書くまで、見張りは失敗します");
+            say!("  注意: この will はビルド元の版が分からないため、ワークフローの uses: が {UNPINNED} のままです。unpinned を40桁のコミット SHA に書き換えるまで、見張りは失敗します");
         } else {
             say!("  見張りが使う版: kako-jun/will の {BUILD_SHA}");
         }

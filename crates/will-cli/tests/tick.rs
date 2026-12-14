@@ -1083,9 +1083,9 @@ fn allowed_short_periods_work_for_every_command_and_are_labelled() {
 
 // ---- ひな形の bash ----
 
-/// ひな形の `run: |` の中身を、順に取り出す。
+/// action の `run: |` の中身を、順に取り出す（ひな形のワークフローは action を呼ぶだけ）。
 fn template_scripts() -> Vec<String> {
-    let template = include_str!("../../../templates/will.yml");
+    let template = include_str!("../../../action.yml");
     let mut scripts = Vec::new();
     let mut lines = template.lines().peekable();
     while let Some(line) = lines.next() {
@@ -1093,7 +1093,7 @@ fn template_scripts() -> Vec<String> {
             continue;
         }
         let mut script = String::new();
-        while let Some(body) = lines.peek().and_then(|l| l.strip_prefix("          ")) {
+        while let Some(body) = lines.peek().and_then(|l| l.strip_prefix("        ")) {
             script.push_str(body);
             script.push('\n');
             lines.next();
