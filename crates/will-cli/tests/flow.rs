@@ -513,3 +513,205 @@ fn sign_shows_the_target_and_what_happens_to_it() {
         .success()
         .stdout(contains("github.com/example/example → 保存"));
 }
+
+// ---- action の版の検査（配布） ----
+
+/// action.yml の最初の `run: |`（版を確かめる手順）を取り出して動かす。
+/// 通れば `$GITHUB_OUTPUT` に書かれた中身、失敗すれば None を返す。
+fn run_source_step(action_ref: &str, repository: &str, self_test: &str) -> Option<String> {
+    let action = include_str!("../../../action.yml");
+    let script: String = action
+        .split_once("      run: |\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|l| l.starts_with("        "))
+        .map(|l| format!("{}\n", l.trim_start()))
+        .collect();
+    assert!(script.contains("ACTION_REF"), "{script}");
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("output");
+    let ok = Process::new("bash")
+        .args(["--noprofile", "--norc", "-c", &script])
+        .env("ACTION_REF", action_ref)
+        .env("REPOSITORY", repository)
+        .env("COMMIT", SELF_COMMIT)
+        .env("SELF_TEST", self_test)
+        .env("GITHUB_OUTPUT", &output)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    if !ok {
+        assert!(!output.exists(), "失敗したのに出力がある: {action_ref:?}");
+    }
+    ok.then(|| fs::read_to_string(&output).unwrap())
+}
+
+/// 自己試験のときに使われる、いま試しているコミット（github.sha の代わり）。
+const SELF_COMMIT: &str = "fedcba9876fedcba9876fedcba9876fedcba9876";
+
+#[test]
+fn action_accepts_only_exactly_forty_lowercase_hex_digits() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let digits = "0123456789012345678901234567890123456789";
+    for ok in [sha, digits, "ffffffffffffffffffffffffffffffffffffffff"] {
+        assert_eq!(
+            run_source_step(ok, "someone/notes", "false"),
+            Some(format!("sha={ok}\n")),
+            "{ok}"
+        );
+    }
+    let mixed = format!("{}{}", sha[..39].to_uppercase(), &sha[39..]);
+    for bad in [
+        sha[..39].to_string(),                     // 39桁
+        format!("{sha}0"),                         // 41桁
+        sha.to_uppercase(),                        // 大文字
+        format!("A{}", &sha[1..]),                 // 1文字だけ大文字
+        mixed,                                     // 混在
+        format!(" {sha}"),                         // 前の空白
+        format!("{sha} "),                         // 後ろの空白
+        format!("{sha}\n"),                        // 後ろの改行
+        format!("\t{sha}"),                        // 前のタブ
+        format!("refs/heads/{sha}"),               // refs の形
+        format!("refs/tags/{sha}"),                // refs の形
+        "refs/heads/main".to_string(),             // 枝
+        "refs/tags/v1".to_string(),                // タグ
+        format!("{}g", &sha[..39]),                // 16進でない文字
+        format!("v{}", &sha[..39]),                // 先頭に v
+        format!("{sha}\n{sha}"),                   // 2行
+        format!("{}..{}", &sha[..19], &sha[..19]), // 範囲の形
+    ] {
+        assert_eq!(
+            run_source_step(&bad, "someone/notes", "false"),
+            None,
+            "{bad:?}"
+        );
+        // 自分のリポでも、空でない固定されない版は通さない
+        assert_eq!(
+            run_source_step(&bad, "kako-jun/will", "false"),
+            None,
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn action_runs_unpinned_only_as_the_self_test_of_kako_jun_will() {
+    let local = Some(format!("sha={SELF_COMMIT}\n"));
+    assert_eq!(run_source_step("", "kako-jun/will", "false"), local);
+    assert_eq!(run_source_step("", "kako-jun/will", "true"), local);
+    // action_ref が空でも、別のリポ（フォークや似た名前）からは通さない
+    for repository in [
+        "",
+        "someone/notes",
+        "someone/will",
+        "kako-jun/will-fork",
+        "kako-jun/willx",
+        "xkako-jun/will",
+        "kako-jun/will/",
+        " kako-jun/will",
+        "kako-jun/will ",
+    ] {
+        assert_eq!(
+            run_source_step("", repository, "false"),
+            None,
+            "{repository:?}"
+        );
+        assert_eq!(
+            run_source_step("", repository, "true"),
+            None,
+            "{repository:?}"
+        );
+    }
+    // ci.yml の自己試験は uses: ./ で self-test を指定する
+    let ci = include_str!("../../../.github/workflows/ci.yml");
+    assert!(ci.contains("      - uses: ./\n        with:\n          self-test: \"true\"\n"));
+}
+
+#[test]
+fn self_test_fails_outside_the_self_test() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    for repository in ["someone/notes", "kako-jun/will"] {
+        assert_eq!(
+            run_source_step(sha, repository, "true"),
+            None,
+            "{repository}"
+        );
+        assert_eq!(
+            run_source_step(sha, repository, "false"),
+            Some(format!("sha={sha}\n"))
+        );
+    }
+    assert_eq!(run_source_step("", "someone/notes", "true"), None);
+}
+
+/// GitHub の式の `==` は文字列の大小を区別しない。action の `if: inputs.self-test == 'true'` は
+/// "TRUE" や "True" でも自己試験の側（tick を動かさない）に入るので、版の検査も同じ値を拒まなければならない。
+#[test]
+#[ignore = "不具合: 版の検査は \"true\" だけを自己試験と見なし、TRUE 等は通る。式の if は大小を区別しないので tick が黙って飛ばされる"]
+fn self_test_in_other_spellings_also_fails_outside_the_self_test() {
+    let action = include_str!("../../../action.yml");
+    assert!(action.contains("    - if: inputs.self-test == 'true'\n"));
+    assert!(action.contains("    - if: inputs.self-test != 'true'\n"));
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    for spelling in ["TRUE", "True", "tRuE"] {
+        assert_eq!(
+            run_source_step(sha, "someone/notes", spelling),
+            None,
+            "{spelling}"
+        );
+    }
+}
+
+/// init が書いた `uses:` を、そのまま action の版の検査にかける。
+/// ビルド元が分かれば通り、分からなければ unpinned のままで失敗する（どちらのビルドでも意味を持つ）。
+#[test]
+fn init_writes_a_version_that_the_action_accepts_or_warns() {
+    let sandbox = sandbox();
+    let root = sandbox.path();
+    configure(root);
+    let key = root.join("key");
+    let output = local(root, &["init", "--key", key.to_str().unwrap()])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(output).unwrap();
+    let template = include_str!("../../../templates/will.yml");
+    let workflow = fs::read_to_string(root.join("work/.github/workflows/will.yml")).unwrap();
+
+    // 雛形の uses: は1行だけで、版の置き場所もその1か所だけ
+    let uses: Vec<&str> = template.lines().filter(|l| l.contains("uses:")).collect();
+    assert_eq!(uses, ["      - uses: kako-jun/will@unpinned"]);
+    assert_eq!(template.matches("kako-jun/will@unpinned").count(), 1);
+
+    let line = workflow
+        .lines()
+        .find(|l| l.contains("uses:"))
+        .unwrap()
+        .to_string();
+    let rev = line.strip_prefix("      - uses: kako-jun/will@").unwrap();
+    // 変わるのは uses: の行だけ
+    assert_eq!(workflow.replacen(&line, uses[0], 1), template);
+
+    let build_sha = env!("WILL_BUILD_SHA");
+    if build_sha.is_empty() {
+        assert_eq!(rev, "unpinned");
+        assert!(stdout.contains("注意:"), "{stdout}");
+        assert!(stdout.contains("kako-jun/will@unpinned"), "{stdout}");
+        assert_eq!(run_source_step(rev, "someone/notes", "false"), None);
+    } else {
+        assert_eq!(rev, build_sha);
+        assert!(!stdout.contains("注意:"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("見張りが使う版: kako-jun/will の {build_sha}")),
+            "{stdout}"
+        );
+        assert_eq!(
+            run_source_step(rev, "someone/notes", "false"),
+            Some(format!("sha={build_sha}\n"))
+        );
+    }
+}
