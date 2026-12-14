@@ -169,7 +169,7 @@ jobs:
 
 action は、固定したコミットにある自分自身のソースから will をビルドし（初回だけ。2回目からは Actions のキャッシュを使います。キャッシュのキーは、ランナーの OS・CPU・イメージ（`ImageOS`。新しい glibc のイメージで作ったビルドを古いイメージで使わないため）・コミット SHA です）、毎時 `will tick` を動かします。権限は `contents: read` と `issues: write` だけで、同時に走るのは1つです。決めた版は、ログとジョブの要約に「will の版」として出ます。
 
-**動かせるランナー**: GitHub が用意する `ubuntu-latest`（上の形のまま）です。action は bash 4 以上と、Rust（cargo）を使います。GitHub の Ubuntu のランナーには、どちらも最初から入っています。自分で用意したランナー（self-hosted）の macOS（bash 3.2）と、Windows のランナーでは確かめていません。
+**動かせるランナー**: GitHub が用意する `ubuntu-latest`（上の形のまま）です。action は bash 4 以上と、Rust（cargo）を使います。GitHub の Ubuntu のランナーには、どちらも最初から入っています。自分で用意したランナー（self-hosted）の macOS（bash 3.2）と、Windows のランナーでは確かめていません。`container:` のジョブも確かめていません（コンテナの中には `ImageOS` が渡らないので、キャッシュのキーのイメージは `unknown` になります）。
 
 利用者が使う action の入力は2つです（もう1つの `self-test` は、will 自身の試験だけのものです）。
 
@@ -180,7 +180,7 @@ action は、固定したコミットにある自分自身のソースから wil
 
 トークンの入力はありません。action の中で `github.token` に固定しています。別のトークンでは、見張りが開いた警告の Issue を見張りのものと認識できないためです。
 
-**版はコミット SHA で固定します。** `uses: kako-jun/will@` の後ろが40桁のコミット SHA でなければ（タグや枝の名前なら）、action は何もせずに失敗します。タグや枝は後から別のコミットに付け替えられるので、あなたが確かめていないコードが、あなたのリポの権限で動くおそれがあるためです。`kako-jun/will` は小文字のまま書いてください。action は版を、ランナーが実際に取り出した自分の置き場所（`github.action_path`。`uses: kako-jun/will@<SHA>` なら `…/_actions/kako-jun/will/<SHA>`）から読み、最後の3つがちょうど `kako-jun`・`will`・40桁の小文字の16進であることを、大小を区別して確かめます。`will init` がビルド元の SHA を分からなかったとき（git の外でビルドした、未コミットの変更がある、など）は、`uses: kako-jun/will@unpinned.lock` のまま置きます。`unpinned.lock` は git の枝やタグの名前になれない値で、決して解決されません。40桁の SHA に書き換えるまで、ワークフローは失敗します。
+**版はコミット SHA で固定します。** `uses: kako-jun/will@` の後ろが40桁のコミット SHA でなければ（タグや枝の名前なら）、action は何もせずに失敗します。タグや枝は後から別のコミットに付け替えられるので、あなたが確かめていないコードが、あなたのリポの権限で動くおそれがあるためです。`kako-jun/will` は小文字のまま書いてください。action は版を、ランナーが実際に取り出した自分の置き場所（`github.action_path`。`uses: kako-jun/will@<SHA>` なら `…/_actions/kako-jun/will/<SHA>`）から読み、最後の4つがちょうど `_actions`・`kako-jun`・`will`・40桁の小文字の16進であることを、大小を区別して確かめます（ランナーは取得した action を必ず `<作業の場所>/_actions/<持ち主>/<リポ>/<版>` に置きます。作業場所の中の写し、たとえば `uses: ./vendor/kako-jun/will/<SHA>` は通しません。例外は kako-jun/will 自身の試験の `uses: ./` だけです）。この検査は書き間違い（タグ・枝・大文字）を止めるためのもので、同じ名前のディレクトリを別の場所に作って（たとえば別のリポで `_actions/kako-jun/will/<SHA>` の形をまねて）わざと呼ぶことまでは止めません。`will init` がビルド元の SHA を分からなかったとき（git の外でビルドした、未コミットの変更がある、など）は、`uses: kako-jun/will@unpinned.lock` のまま置きます。`unpinned.lock` は git の枝やタグの名前になれない値で、決して解決されません。40桁の SHA に書き換えるまで、ワークフローは失敗します。
 
 **版に `github.action_ref` は使いません。** composite action の中では、`github.action_ref` が空になったり、別の composite action の中から呼んだ（入れ子の）ときに外側の action の版になったりする既知の不具合があります（[actions/runner#2473](https://github.com/actions/runner/issues/2473)・[#2525](https://github.com/actions/runner/issues/2525)）。そのため、ビルドに使うのと同じ置き場所から版を読みます。入れ子で呼んでも、置き場所は内側の `kako-jun/will` 自身のものなので、確かめる版とビルドするソースはずれません（ただし、入れ子の呼び出しも含め、別のリポから実際に呼んで動くことは、まだ確かめていません）。
 

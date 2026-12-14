@@ -692,6 +692,8 @@ fn action_reads_the_version_only_from_its_path() {
         // 末尾の / は1つだけ外す
         format!("{}/", installed(sha)),
         format!("D:\\a\\_actions\\kako-jun\\will\\{sha}\\"),
+        // コンテナのジョブ（作業の場所は /__w）
+        format!("/__w/_actions/kako-jun/will/{sha}"),
     ] {
         // action_ref が空でも、別の値でも、置き場所で決まる
         for action_ref in ["", sha, other, "v1", "main"] {
@@ -726,6 +728,14 @@ fn action_reads_the_version_only_from_its_path() {
         // 入れ子: 外側の action の置き場所
         "/home/runner/work/_actions/someone/wrapper/v1".to_string(),
         format!("/home/runner/work/_actions/someone/wrapper/{sha}"),
+        // _actions の下でない置き場所（作業場所の中の写しなど）
+        format!("{OUTSIDE}/vendor/kako-jun/will/{sha}"),
+        format!("/home/runner/work/kako-jun/will/{sha}"),
+        format!("D:\\a\\notes\\notes\\vendor\\kako-jun\\will\\{sha}"),
+        // _actions はあるが、kako-jun の直前が _actions でない（別の action の中の写し）
+        format!("/home/runner/work/_actions/someone/x/main/kako-jun/will/{sha}"),
+        format!("/home/runner/work/x_actions/kako-jun/will/{sha}"),
+        format!("/home/runner/work/_actions_/kako-jun/will/{sha}"),
         // 置き場所の下や、置き場所の外
         format!("{}/sub", installed(sha)),
         format!("{}//", installed(sha)),
@@ -1072,9 +1082,15 @@ fn action_caches_the_build_even_when_tick_fails() {
     let save = find("uses: actions/cache/save@");
     let tick = find("will \"${args[@]}\"");
     assert!(source < restore && restore < build && build + 1 == save && save < tick);
-    assert!(steps[restore].starts_with("id: cache\n"));
-    let miss = "if: steps.cache.outputs.cache-hit != 'true'\n";
-    assert!(steps[build].starts_with(miss), "{}", steps[build]);
+    // will 自身の試験（self-test）ではキャッシュを読まず、毎回ビルドする
+    assert!(
+        steps[restore].starts_with("id: cache\n      if: steps.source.outputs.mode == 'tick'\n"),
+        "{}",
+        steps[restore]
+    );
+    let build_if =
+        "if: steps.source.outputs.mode == 'self-test' || steps.cache.outputs.cache-hit != 'true'\n";
+    assert!(steps[build].starts_with(build_if), "{}", steps[build]);
     // will 自身の試験（self-test）では保存しない
     let save_if =
         "if: steps.cache.outputs.cache-hit != 'true' && steps.source.outputs.mode == 'tick'\n";
@@ -1170,6 +1186,11 @@ fn init_writes_a_version_that_the_action_accepts_or_warns() {
         for word in ["identical", "ahead", "diverged"] {
             assert!(stdout.contains(word), "{stdout}");
         }
+        // GitHub が解決するのはフォークにだけあるコミットまで。手元にしかないコミットは解決できない
+        assert!(
+            stdout.contains("手元にしかないコミットは解決できず、見張りが失敗します"),
+            "{stdout}"
+        );
         assert!(!stdout.contains("/commit/"), "{stdout}");
         assert!(!stdout.contains("どの枝にも属さない"), "{stdout}");
         assert_eq!(pinned(rev, "false"), passed(build_sha, "tick"));

@@ -18,7 +18,7 @@ inputs:
     default: "false"
   # トークンの入力は作らない。github.token に固定する（下の tick の手順を参照）
   self-test:
-    description: kako-jun/will 自身の試験（uses ./）専用。ビルドと起動だけを確かめ、tick は動かさない
+    description: "kako-jun/will 自身の試験（uses: ./）専用。ビルドと起動だけを確かめ、tick は動かさない"
     required: false
     default: "false"
 
@@ -45,8 +45,13 @@ runs:
             exit 1
           fi
           local_call=true
-        elif [[ "$normalized_path" =~ /kako-jun/will/([0-9a-f]{40})$ ]]; then
-          # 置き場所の最後の3つが、ちょうど kako-jun と will と、40桁の小文字の16進（大小を区別する）
+        elif [[ "$normalized_path" =~ /_actions/kako-jun/will/([0-9a-f]{40})$ ]]; then
+          # 置き場所の最後の4つが、ちょうど _actions と kako-jun と will と、40桁の小文字の16進（大小を区別する）。
+          # ランナーは取得した action を必ず <作業の場所>/_actions/<持ち主>/<リポ>/<版> に置く
+          # （コンテナの中では /__w/_actions/...、Windows では D:\a\_actions\...）。
+          # 作業場所の中の写し（uses: ./vendor/kako-jun/will/<SHA> など）は通さない。
+          # これは書き間違い（タグ・枝・大文字）を止めるためのもので、同じ名前のディレクトリを
+          # 別の場所にわざと作って呼ぶことまでは止めない
           sha="${BASH_REMATCH[1]}"
           local_call=false
         else
@@ -100,13 +105,14 @@ runs:
         ALLOW_SHORT: ${{ inputs.allow-short }}
     # actions/cache は、ジョブが成功したときにしか保存しない。tick は「不明」などで失敗で終わるので、
     # 読み出しと保存を分け、ビルドが通った直後に保存する（キーと場所は両方で同じ）。
-    # キーは OS・CPU・イメージ・版
+    # キーは OS・CPU・イメージ・版。will 自身の試験（self-test）では読み出しも保存もせず、毎回ビルドする
     - id: cache
+      if: steps.source.outputs.mode == 'tick'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ~/.will-action/bin
         key: will-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.image }}-${{ steps.source.outputs.sha }}
-    - if: steps.cache.outputs.cache-hit != 'true'
+    - if: steps.source.outputs.mode == 'self-test' || steps.cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail

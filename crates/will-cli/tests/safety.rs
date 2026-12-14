@@ -683,12 +683,15 @@ fn every_external_action_is_pinned_to_a_commit() {
         let uses = uses_values(file);
         // 読み取りの取りこぼしで素通りしないように、少なくとも1つはある
         assert!(!uses.is_empty(), "{name}");
-        // 取り出せなかった uses: は、注釈か、スクリプトの echo の中だけ
+        // 取り出せなかった uses: は、注釈か、スクリプトの echo か、入力の説明（description:）の中だけ
         for line in file.lines().filter(|l| l.contains("uses:")) {
             let before = line.split_once("uses:").unwrap().0;
             let step = before.trim_start().trim_start_matches("- ").is_empty();
+            let text = line.trim_start();
             assert!(
-                step || before.contains('#') || line.trim_start().starts_with("echo "),
+                step || before.contains('#')
+                    || text.starts_with("echo ")
+                    || text.starts_with("description: "),
                 "{name}: {line}"
             );
         }
