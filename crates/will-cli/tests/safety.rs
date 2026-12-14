@@ -755,7 +755,7 @@ fn release_can_write_contents_only_in_the_job_that_publishes() {
 
     let jobs = jobs(release);
     let names: Vec<&str> = jobs.iter().map(|(n, _)| *n).collect();
-    assert_eq!(names, ["build", "release"]);
+    assert_eq!(names, ["version", "build", "release"]);
     for (name, text) in &jobs {
         if text.contains("gh release create") {
             assert_eq!(*name, "release");
@@ -785,8 +785,72 @@ fn release_can_write_contents_only_in_the_job_that_publishes() {
         ]
     );
 
+    // 版の照合が通ってからビルドし、Releases は下書きで作って SHA256SUMS を添える。同じタグの実行は1つずつ
+    let job = |name: &str| jobs.iter().find(|(n, _)| *n == name).unwrap().1.clone();
+    assert!(job("build").contains("    needs: version\n"));
+    assert!(job("release").contains("    needs: build\n"));
+    let publish = job("release");
+    let create = publish
+        .lines()
+        .find(|l| l.contains("gh release create"))
+        .unwrap();
+    assert!(create.contains(" --draft"), "{create}");
+    assert!(publish.contains("sha256sum"));
+    assert!(publish.contains("SHA256SUMS"));
+    assert!(!release.contains("--publish") && !release.contains("draft=false"));
+    let (_, concurrency) = head.split_once("\nconcurrency:\n").unwrap();
+    assert!(
+        concurrency.starts_with("  group: release-${{ inputs.tag || github.ref_name }}\n"),
+        "{concurrency}"
+    );
+
     // ci.yml は書き込みを持たない
     let ci = include_str!("../../../.github/workflows/ci.yml");
     assert!(ci.contains("\npermissions:\n  contents: read\n"));
     assert!(!ci.contains("write"));
+}
+
+/// release.yml の `version` ジョブの bash を、この crate で実際に動かす。
+/// タグ（先頭の v を除く）が will-cli の版と同じときだけ通る。
+#[test]
+fn release_checks_that_the_tag_matches_the_crate_version() {
+    let release = include_str!("../../../.github/workflows/release.yml");
+    let job = jobs(release)
+        .into_iter()
+        .find(|(n, _)| *n == "version")
+        .unwrap()
+        .1;
+    let script: String = job
+        .split_once("      - run: |\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("          "))
+        .map(|l| format!("{}\n", l.strip_prefix("          ").unwrap_or("")))
+        .collect();
+    assert!(script.contains("TAG"), "{script}");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let run = |tag: &str| {
+        let out = Process::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .current_dir(&root)
+            .env("TAG", tag)
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(run(&format!("v{version}")).0);
+    for tag in [
+        version.to_string(),
+        format!("v{version}.1"),
+        format!("vv{version}"),
+        format!("V{version}"),
+        "v9999.0.0".to_string(),
+        String::new(),
+    ] {
+        let (ok, stderr) = run(&tag);
+        assert!(!ok, "{tag}");
+        assert!(stderr.contains("will-cli の版"), "{tag}: {stderr}");
+    }
 }
