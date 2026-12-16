@@ -17,8 +17,11 @@ use crate::inspect::valid_commit;
 use crate::platform::{
     change_marker, parse_change_marker, ChangeNotice, Platform, Posted, PulseIssue, Warning,
     Warnings, Watch, CHANGE_TITLE_PREFIX, PULSE_TITLE, TRIGGER_MARKER, WARNING_MARKER,
-    WARNING_TITLE, WATCHER_LOGIN, WORKFLOW_FILE,
+    WARNING_TITLE, WORKFLOW_FILE,
 };
+
+/// Actions の `GITHUB_TOKEN` で作ったものの作成者。利用者はこの名前を取れない（GitHub 固有。trait には出さない）。
+pub const WATCHER_LOGIN: &str = "github-actions[bot]";
 
 const RAW: &str = "Accept: application/vnd.github.raw+json";
 

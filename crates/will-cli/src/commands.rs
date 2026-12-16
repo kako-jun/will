@@ -18,6 +18,10 @@ use crate::platform::{
     ChangeNotice, Platform, Warnings, TRIGGER_MARKER, WARNING_MARKER, WORKFLOW_FILE,
 };
 
+#[cfg(test)]
+#[path = "gitlab_boundary_tests.rs"]
+mod gitlab_boundary_tests;
+
 const WORKFLOW: &str = include_str!("../../../templates/will.yml");
 /// 雛形の `uses:` の、版が未記入の置き場所。`init` がビルド元の SHA に置き換える。
 /// `unpinned.lock` は、`.lock` で終わるので git の枝やタグの名前になれない（`git check-ref-format`）。

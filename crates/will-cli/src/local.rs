@@ -17,8 +17,11 @@ use crate::inspect::SystemRunner;
 use crate::platform::{
     change_marker, parse_change_marker, ChangeNotice, Platform, Posted, PulseIssue, Warning,
     Warnings, Watch, CHANGE_TITLE_PREFIX, PULSE_TITLE, TRIGGER_MARKER, WARNING_MARKER,
-    WARNING_TITLE, WATCHER_LOGIN,
+    WARNING_TITLE,
 };
+
+/// 手元の保存で、見張りが書いたものの作成者の名前（試験の issues.json と同じ値）。
+const WATCHER: &str = "github-actions[bot]";
 
 pub struct LocalStore {
     dir: PathBuf,
@@ -156,7 +159,7 @@ impl Platform for LocalStore {
     fn change_notices(&self) -> Result<Vec<ChangeNotice>, CliError> {
         let mut notices = Vec::new();
         for issue in self.load()?.issues {
-            if !issue.title.starts_with(CHANGE_TITLE_PREFIX) || issue.author != WATCHER_LOGIN {
+            if !issue.title.starts_with(CHANGE_TITLE_PREFIX) || issue.author != WATCHER {
                 continue;
             }
             let (Some((seq, digest)), Some(opened_at)) =
@@ -191,7 +194,7 @@ impl Platform for LocalStore {
             number,
             title: format!("{CHANGE_TITLE_PREFIX} seq {seq}"),
             body: format!("{}\n{body}", change_marker(seq, digest)),
-            author: WATCHER_LOGIN.into(),
+            author: WATCHER.into(),
             created_at: Some(opened_at),
             closed: false,
             edited: false,
@@ -289,7 +292,7 @@ impl Platform for LocalStore {
             if issue.closed
                 || issue.title != WARNING_TITLE
                 || !issue.body.starts_with(WARNING_MARKER)
-                || issue.author != WATCHER_LOGIN
+                || issue.author != WATCHER
             {
                 continue;
             }
@@ -312,7 +315,7 @@ impl Platform for LocalStore {
             number,
             title: WARNING_TITLE.into(),
             body: body.into(),
-            author: WATCHER_LOGIN.into(),
+            author: WATCHER.into(),
             created_at: Some(opened_at),
             closed: false,
             edited: false,
@@ -327,7 +330,7 @@ impl Platform for LocalStore {
         Ok(Self::issue_mut(&mut store, warning)?
             .comments
             .iter()
-            .any(|c| c.author == WATCHER_LOGIN && c.body.starts_with(TRIGGER_MARKER)))
+            .any(|c| c.author == WATCHER && c.body.starts_with(TRIGGER_MARKER)))
     }
 
     fn record_trigger(&self, warning: u64, body: &str) -> Result<(), CliError> {
@@ -337,7 +340,7 @@ impl Platform for LocalStore {
             .comments
             .push(StoredComment {
                 body: body.into(),
-                author: WATCHER_LOGIN.into(),
+                author: WATCHER.into(),
                 created_at,
                 updated_at: created_at,
             });

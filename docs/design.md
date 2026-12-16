@@ -112,13 +112,15 @@ GitHub と GitLab の対応（試作は GitHub だけ実装。GitLab は境界�
 | 役割 | GitHub | GitLab |
 |---|---|---|
 | WILL の置き場 | リポの既定ブランチ | 同じ |
-| 見張りの定期実行 | Actions の `schedule` | pipeline schedule（作成者の権限で動く） |
+| 見張りの定期実行 | Actions の `schedule` | pipeline schedule。**確認済み**（[公式](https://docs.gitlab.com/ci/pipelines/schedules/)）: 所有者の権限で動き、所有者が停止・プロジェクトから外されると `Inactive` になりうる。Maintainer 以上が Take ownership で戻す。**未実装**（`.gitlab-ci.yml` の雛形も未作成） |
 | 手動・時間を進めた予行 | `workflow_dispatch` の入力 | 手動のパイプライン実行と CI 変数 |
-| 脈の受け口（サーバー時刻） | Issue「will: pulse」のコメントの `created_at` | Issue の note の `created_at` |
-| 警告と通知 | Issue を開き、リポの持ち主を @ で呼ぶ（GitHub の通知） | Issue と @（GitLab の通知） |
+| 脈の受け口（サーバー時刻） | Issue「will: pulse」のコメントの `created_at` | Issue の note の `created_at`・`updated_at`（**確認済み**: [公式](https://docs.gitlab.com/api/notes/)の応答例にある。`system` 欄で自動生成の note を見分けられる）。編集された note を除く判定に使えるかの実機確認は **未確認** |
+| 警告と通知 | Issue を開き、リポの持ち主を @ で呼ぶ（GitHub の通知） | Issue と @。見張りの作成者を見分ける方法（GitHub は `github-actions[bot]`）と、通知が実際に届くかは **未確認** |
 | 発動の記録 | 警告 Issue へのコメント、ジョブの要約 | 同様 |
 | 猶予・立会人（将来） | 環境の待機（最長 43,200分＝30日）と承認者（最大6人、自己承認の禁止あり）。**無料・Pro・Team では公開リポだけ**（確認済み）。ワークフローの実行は待機と承認を含め35日で打ち切り（確認済み） | 保護された環境の承認。必要な契約の種類は **未確認** |
 | 実行の資格（将来） | ジョブの `GITHUB_TOKEN`（そのリポのみ）、他の物には GitHub App | CI_JOB_TOKEN、他は project access token（期限の上限は **未確認**） |
+
+**境界の確認（作業順7。実装済み）**: `Platform` trait から GitHub 固有の名前を外した（見張りの作成者名 `WATCHER_LOGIN` は `github.rs` に閉じた。`repo_id` は `<ホスト>/<パス>` で、脈の署名に入る）。GitHub 版とは別名の偽アダプタ `FakeGitLab`（`crates/will-cli/src/gitlab_boundary_tests.rs`）で、`ping`・`tick`・`status` が trait だけを通して動くこと（脈の署名にその `repo_id` が入る、警告は1つだけ開く、発動（予行）の記録は1度だけ、脈で閉じる、`--as-of` は書かない）を試験した。**まだ残る GitHub 固有**: `will init`（`.github/workflows` の雛形と `github-repo` の既定の WILL）、`dry_run` の外のコマンド（`gh`・`github.com/` の対象の検証。`Runner` 自体は呼び出し口で、GitLab 固有の語は持たない）。GitLab の実アダプタ（REST の呼び出し・`.gitlab-ci.yml`・`init` の対応）と実機の確認は **未実装・未確認**。
 
 **GitLab を試作で実装しない理由**: アダプタ自体は小さいが、実機で確かめるには GitLab のアカウント・プロジェクト・Runner の時間を別に用意し、両方の CI を維持する必要がある。試作の目的（プロトコルと判定が動くこと）には GitHub 1つで足りる。trait と、記録した応答で動くテスト用の偽アダプタがあれば、後で足すのは小さい。
 
@@ -663,7 +665,7 @@ $ will execute --dry-run
 4. **行き先ごとの dry-run の文**（実装済み 2026-12-11。次の作業: snapshot の検査を `git archive HEAD` の展開に対して行い、HEAD のコミットそのものを検査する。外のコマンドは読み取り専用・上限つき・失敗は「未取得」「未検査」）: 継ぐ・公開（ファイル数、`gh` で Issue/PR 数、gitleaks を呼ぶ。無ければ「未検査」）・保存・緩める（git の履歴から他の貢献者を数える）・畳む、止血、お願い、法的な注意
 5. **WILL の書き換えの安全**（実装済み 2026-12-11。次の作業: ①見張りが確かめた有効な版の記録（最初の WILL の通知）を残して、通知していない版の書き換えも検出できるようにする ②2.2 の60日の実機観察を始める。手順は [observation.md](observation.md)、使い捨てリポを作る権限は依頼者）: seq の最大値（git の履歴から）、`change_cooldown`、変更の通知と差分
 6. **配布**（実装済み 2026-12-14。残り: ①別のリポのワークフローから `kako-jun/will@<SHA>` を実際に呼んで動くことの確認は未実施（使い捨てリポへの書き込みが要るので、依頼者に確かめてから） ②リリースするか（タグを打つか）は依頼者が決める）: `action.yml`（composite action）で利用者のワークフローを数行にする、CI での `uses: ./` の自己試験（ビルドと起動まで）、release.yml（置くだけ。下書き・SHA256SUMS・版の照合）、README の使い方。版は置き場所だけから読む（2.1。入れ子の呼び出しも、置き場所の形が正しければ通る。実機では未確認）
-7. **GitLab の境界**: trait の確認と偽アダプタのテスト、対応表の更新（実装はしない）
+7. **GitLab の境界**（実装済み 2026-12-16。trait から GitHub 固有の名前を外し、偽アダプタ `FakeGitLab` で `ping`・`tick`・`status` を試験し、対応表を公式資料で更新した。次の作業: ①GitLab の実アダプタ ②`init` と `dry_run` の GitHub 固有部分の切り分け ③GitLab 上の実機確認。いずれも実装はまだで、実機では **未確認**）
 
 本物の実行（次の版）は「緩める」の告知と LICENSE への追記から、環境 `will-execute` を通して始める。
 
