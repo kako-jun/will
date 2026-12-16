@@ -3,7 +3,7 @@
 //! （ping・tick・status）が、プラットフォームに依存せず動くことを確かめる。
 //! 本物の GitLab には触れない。GitLab の実装は、この偽アダプタと同じ形で足す。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::process::Command;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -11,7 +11,7 @@ use will_core::history::{Body, Candidate, Completeness, RawHistory};
 use will_core::pulse::Comment;
 use will_core::sig;
 
-use super::{ping, status, template, tick};
+use super::{judge, ping, report, status, template, tick};
 use crate::error::CliError;
 use crate::keys;
 use crate::platform::{
@@ -38,6 +38,11 @@ struct State {
 struct FakeGitLab {
     will: String,
     state: RefCell<State>,
+    /// 見張りが作ったのではない、警告の目印つきの Issue（作成者の判定はアダプタの仕事）。
+    foreign: Cell<Option<u64>>,
+    /// 見張りの資格か。偽なら `ensure_watcher` が失敗する。
+    watcher_ok: Cell<bool>,
+    ensure_watcher_calls: Cell<usize>,
 }
 
 impl FakeGitLab {
@@ -64,6 +69,15 @@ impl Platform for FakeGitLab {
     }
     fn owner(&self) -> String {
         "group".into()
+    }
+    fn ensure_watcher(&self) -> Result<(), CliError> {
+        self.ensure_watcher_calls
+            .set(self.ensure_watcher_calls.get() + 1);
+        if self.watcher_ok.get() {
+            Ok(())
+        } else {
+            Err(CliError::Other("見張りの資格ではない（試験）".into()))
+        }
     }
     fn repo_id(&self) -> String {
         REPO.into()
@@ -125,7 +139,7 @@ impl Platform for FakeGitLab {
                     opened_at: n.opened_at,
                 })
                 .collect(),
-            foreign: None,
+            foreign: self.foreign.get(),
         })
     }
     fn open_warning(&self, body: &str) -> Result<Warning, CliError> {
@@ -172,6 +186,38 @@ impl Platform for FakeGitLab {
     }
 }
 
+fn fake(will: String, now: DateTime<Utc>) -> FakeGitLab {
+    FakeGitLab {
+        will,
+        state: RefCell::new(State {
+            now,
+            pulses: Vec::new(),
+            notes: Vec::new(),
+        }),
+        foreign: Cell::new(None),
+        watcher_ok: Cell::new(true),
+        ensure_watcher_calls: Cell::new(0),
+    }
+}
+
+/// 署名つきの WILL と、その鍵。
+fn signed_will(dir: &std::path::Path) -> (String, std::path::PathBuf) {
+    let key = dir.join("key");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let author = keys::public_key(&key).unwrap();
+    let mut body = template(&author, "group/proj");
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    let signature = keys::sign(&key, sig::NAMESPACE_FILE, body.as_bytes()).unwrap();
+    (format!("{body}{signature}"), key)
+}
+
 fn at(text: &str) -> DateTime<Utc> {
     text.parse().unwrap()
 }
@@ -179,30 +225,9 @@ fn at(text: &str) -> DateTime<Utc> {
 #[test]
 fn a_gitlab_shaped_adapter_drives_ping_tick_and_status() {
     let dir = tempfile::tempdir().unwrap();
-    let key = dir.path().join("key");
-    let made = Command::new("ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
-        .arg(&key)
-        .status()
-        .unwrap();
-    assert!(made.success());
-
-    // 署名つきの WILL（書式はプラットフォームに依らない）
-    let author = keys::public_key(&key).unwrap();
-    let mut body = template(&author, "group/proj");
-    if !body.ends_with('\n') {
-        body.push('\n');
-    }
-    let signature = keys::sign(&key, sig::NAMESPACE_FILE, body.as_bytes()).unwrap();
+    let (will, key) = signed_will(dir.path());
     let t0 = at("2026-01-01T00:00:00Z");
-    let platform = FakeGitLab {
-        will: format!("{body}{signature}"),
-        state: RefCell::new(State {
-            now: t0,
-            pulses: Vec::new(),
-            notes: Vec::new(),
-        }),
-    };
+    let platform = fake(will, t0);
     let day = TimeDelta::days(1);
 
     // 脈を送る。署名の対象は、このプラットフォームの repo_id
@@ -210,13 +235,18 @@ fn a_gitlab_shaped_adapter_drives_ping_tick_and_status() {
     let pulses = platform.pulses().unwrap();
     assert_eq!(pulses.len(), 1);
     assert!(pulses[0].body.contains(REPO));
-    assert!(!pulses[0].body.contains("github"));
+    // 脈の本文の2行目が、このプラットフォームの repo_id そのもの
+    assert_eq!(pulses[0].body.lines().nth(1), Some(REPO));
 
     // 脈の途絶の前は何も書かない
     platform.set_now(t0 + day * 29);
     tick(&platform, false, None).unwrap();
-    status(&platform, false, None).unwrap();
+    status(&platform, false, None).unwrap(); // 落ちないこと（出力は標準出力へ直接出るので、下で report を見る）
+    let judged = judge(&platform, false, None).unwrap();
+    let text = report(&judged, false);
+    assert!(text.contains("状態: 脈あり"), "{text}");
     assert_eq!(platform.counts(), (0, 0));
+    assert_eq!(platform.ensure_watcher_calls.get(), 0);
 
     // 警告まで過ぎたら、1つだけ開く。何度回しても増えない
     platform.set_now(t0 + day * 31);
@@ -224,6 +254,7 @@ fn a_gitlab_shaped_adapter_drives_ping_tick_and_status() {
         tick(&platform, false, None).unwrap();
     }
     assert_eq!(platform.counts(), (1, 0));
+    assert!(platform.ensure_watcher_calls.get() > 0);
     assert!(platform.state.borrow().notes[0]
         .body
         .starts_with(WARNING_MARKER));
@@ -245,4 +276,30 @@ fn a_gitlab_shaped_adapter_drives_ping_tick_and_status() {
     platform.set_now(t0 + day * 200);
     tick(&platform, false, Some(t0 + day * 300)).unwrap();
     assert_eq!(platform.counts(), (0, 1));
+}
+
+#[test]
+fn the_watchers_identity_check_stays_in_the_adapter() {
+    let dir = tempfile::tempdir().unwrap();
+    let (will, key) = signed_will(dir.path());
+    let t0 = at("2026-01-01T00:00:00Z");
+    let platform = fake(will, t0);
+    ping(&platform, Some(key), false).unwrap();
+    platform.set_now(t0 + TimeDelta::days(31));
+
+    // 見張りの資格でなければ、何も書かずに失敗する
+    platform.watcher_ok.set(false);
+    assert!(tick(&platform, false, None).is_err());
+    assert_eq!(platform.counts(), (0, 0));
+
+    // 見張りが作ったのではない目印つきの Issue があれば、増やさないように新しい警告を開かない
+    platform.watcher_ok.set(true);
+    platform.foreign.set(Some(99));
+    assert!(tick(&platform, false, None).is_err());
+    assert_eq!(platform.counts(), (0, 0));
+
+    // 片づけば、開く
+    platform.foreign.set(None);
+    tick(&platform, false, None).unwrap();
+    assert_eq!(platform.counts(), (1, 0));
 }

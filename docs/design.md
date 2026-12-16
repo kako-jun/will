@@ -120,7 +120,7 @@ GitHub と GitLab の対応（試作は GitHub だけ実装。GitLab は境界�
 | 猶予・立会人（将来） | 環境の待機（最長 43,200分＝30日）と承認者（最大6人、自己承認の禁止あり）。**無料・Pro・Team では公開リポだけ**（確認済み）。ワークフローの実行は待機と承認を含め35日で打ち切り（確認済み） | 保護された環境の承認。必要な契約の種類は **未確認** |
 | 実行の資格（将来） | ジョブの `GITHUB_TOKEN`（そのリポのみ）、他の物には GitHub App | CI_JOB_TOKEN、他は project access token（期限の上限は **未確認**） |
 
-**境界の確認（作業順7。実装済み）**: `Platform` trait から GitHub 固有の名前を外した（見張りの作成者名 `WATCHER_LOGIN` は `github.rs` に閉じた。`repo_id` は `<ホスト>/<パス>` で、脈の署名に入る）。GitHub 版とは別名の偽アダプタ `FakeGitLab`（`crates/will-cli/src/gitlab_boundary_tests.rs`）で、`ping`・`tick`・`status` が trait だけを通して動くこと（脈の署名にその `repo_id` が入る、警告は1つだけ開く、発動（予行）の記録は1度だけ、脈で閉じる、`--as-of` は書かない）を試験した。**まだ残る GitHub 固有**: `will init`（`.github/workflows` の雛形と `github-repo` の既定の WILL）、`dry_run` の外のコマンド（`gh`・`github.com/` の対象の検証。`Runner` 自体は呼び出し口で、GitLab 固有の語は持たない）。GitLab の実アダプタ（REST の呼び出し・`.gitlab-ci.yml`・`init` の対応）と実機の確認は **未実装・未確認**。
+**境界の確認（作業順7。実装済み）**: `Platform` trait から GitHub 固有の名前を外した（見張りの作成者名 `WATCHER_LOGIN` は `github.rs` に閉じた。`repo_id` は `<ホスト>/<パス>` で、脈の署名に入る）。GitHub 版とは別名の偽アダプタ `FakeGitLab`（`crates/will-cli/src/gitlab_boundary_tests.rs`）で、`ping`・`tick`・`status` が trait だけを通して動くこと（`status` は落ちないことと、判定の文面だけ。見張りの作成者の判定は、`ensure_watcher` の失敗と `foreign` の扱いがアダプタ側に閉じることまで。実際の作成者の見分け方は GitLab では未確認。脈の署名にその `repo_id` が入る、警告は1つだけ開く、発動（予行）の記録は1度だけ、脈で閉じる、`--as-of` は書かない）を試験した。**まだ残る GitHub 固有**: `will init`（`.github/workflows` の雛形と `github-repo` の既定の WILL）、`dry_run` が呼ぶ外のコマンド（`gh`・`github.com/` の対象の検証。`Runner` 自体は呼び出し口で、GitLab 固有の語は持たない）。GitLab の実アダプタ（REST の呼び出し・`.gitlab-ci.yml`・`init` の対応）と実機の確認は **未実装・未確認**。
 
 **GitLab を試作で実装しない理由**: アダプタ自体は小さいが、実機で確かめるには GitLab のアカウント・プロジェクト・Runner の時間を別に用意し、両方の CI を維持する必要がある。試作の目的（プロトコルと判定が動くこと）には GitHub 1つで足りる。trait と、記録した応答で動くテスト用の偽アダプタがあれば、後で足すのは小さい。
 

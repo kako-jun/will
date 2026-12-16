@@ -21,7 +21,7 @@ use crate::platform::{
 };
 
 /// Actions の `GITHUB_TOKEN` で作ったものの作成者。利用者はこの名前を取れない（GitHub 固有。trait には出さない）。
-pub const WATCHER_LOGIN: &str = "github-actions[bot]";
+pub(crate) const WATCHER_LOGIN: &str = "github-actions[bot]";
 
 const RAW: &str = "Accept: application/vnd.github.raw+json";
 

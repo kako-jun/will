@@ -20,8 +20,8 @@ use crate::platform::{
     WARNING_TITLE,
 };
 
-/// 手元の保存で、見張りが書いたものの作成者の名前（試験の issues.json と同じ値）。
-const WATCHER: &str = "github-actions[bot]";
+/// 手元の保存で、見張りが書いたものの作成者の名前。試験の issues.json が GitHub の見張りと同じ値を使うので、共有する。
+use crate::github::WATCHER_LOGIN as WATCHER;
 
 pub struct LocalStore {
     dir: PathBuf,
