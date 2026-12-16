@@ -289,13 +289,16 @@ fn the_watchers_identity_check_stays_in_the_adapter() {
 
     // 見張りの資格でなければ、何も書かずに失敗する
     platform.watcher_ok.set(false);
-    assert!(tick(&platform, false, None).is_err());
+    let err = tick(&platform, false, None).unwrap_err().to_string();
+    assert!(err.contains("見張りの資格ではない"), "{err}");
+    assert_eq!(platform.ensure_watcher_calls.get(), 1);
     assert_eq!(platform.counts(), (0, 0));
 
     // 見張りが作ったのではない目印つきの Issue があれば、増やさないように新しい警告を開かない
     platform.watcher_ok.set(true);
     platform.foreign.set(Some(99));
-    assert!(tick(&platform, false, None).is_err());
+    let err = tick(&platform, false, None).unwrap_err().to_string();
+    assert!(err.contains("目印があります"), "{err}");
     assert_eq!(platform.counts(), (0, 0));
 
     // 片づけば、開く
