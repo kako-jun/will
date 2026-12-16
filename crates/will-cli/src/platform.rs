@@ -1,5 +1,7 @@
 //! 外の世界との境界。コマンドはこの trait を通してだけプラットフォームと話す。
 //!
+//! GitHub・GitLab など、プラットフォーム固有の名前（見張りの作成者名・CI の書式）はここに置かず、各アダプタに閉じる。
+//!
 //! 書き込みは次だけ。脈の Issue を作る、脈をコメントする、警告の Issue を開く・閉じる、
 //! 警告の Issue に発動（予行）の記録をコメントする、WILL の変更の通知の Issue を開く・閉じる。
 
@@ -42,9 +44,6 @@ pub fn parse_change_marker(body: &str) -> Option<(u64, String)> {
         .flatten()
         .map(|n| (n, digest.to_string()))
 }
-
-/// Actions の `GITHUB_TOKEN` で作ったものの作成者。利用者はこの名前を取れない。
-pub const WATCHER_LOGIN: &str = "github-actions[bot]";
 
 pub struct PulseIssue {
     pub number: u64,
@@ -103,7 +102,7 @@ pub trait Platform {
     fn ensure_watcher(&self) -> Result<(), CliError> {
         Ok(())
     }
-    /// 脈に書き込むリポの名前（`github.com/<owner>/<repo>`、小文字）。
+    /// 脈に書き込むリポの名前（`<ホスト>/<パス>`、小文字。例: `github.com/<owner>/<repo>`）。プラットフォームごとに別の名前になり、脈の署名に入る。
     fn repo_id(&self) -> String;
     /// このリポに書き込む権限が無ければ失敗する。何かを作る前に呼ぶ。
     fn ensure_writable(&self) -> Result<(), CliError> {
